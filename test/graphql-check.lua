@@ -14,7 +14,6 @@ local cases = {
   { true,  j("mutation M { a: createIssue(input: {}) { clientMutationId } b: addLabelsToLabelable(input: {}) { clientMutationId } }") },
   { true,  j("query Q { viewer { ...F } } fragment F on User { login }") },
   { true,  j("# a comment with mutation { mergePullRequest }\nquery { viewer { login } }") },
-  { true,  j("mutation { addComment(input: {body: \"\"\"block \\\"\"\" with } brace\"\"\"}) { clientMutationId } }") },
   -- refused: merges, approvals, ref and settings changes, however they are spelled
   { false, j("mutation { mergePullRequest(input: {pullRequestId: \"x\"}) { clientMutationId } }") },
   { false, j("mutation { a: createIssue(input: {}) { clientMutationId } b: mergePullRequest(input: {}) { clientMutationId } }") },
@@ -29,6 +28,18 @@ local cases = {
   { false, j("mutation { ... on Mutation { mergePullRequest(input: {}) { clientMutationId } } }") },
   { false, j("fragment M on Mutation { mergePullRequest(input: {}) { clientMutationId } } query { viewer { login } }") },
   { false, j("subscription { x }") },
+  -- block strings are refused wherever they appear: lexers disagree on their end (4 or 5 quotes)
+  { false, j("mutation { addComment(input: {body: \"\"\"block \\\"\"\" with } brace\"\"\"}) { clientMutationId } }") },
+  { false, j("query { search(query: \"\"\"x\"\"\", type: ISSUE) { issueCount } }") },
+  { false, '{"query":"query Q($a: [String!] = [\\\"\\\"\\\"abc\\\"\\\"\\\"\\\"\\\"\\\"x\\\"]) { viewer { login } } mutation M($b: [String!] = [ # \\\"\\\"\\\"\\n]) { mergePullRequest(input:{pullRequestId:\\\"PR_x\\\"}) { clientMutationId } }","operationName":"M"}' },
+  { false, j("# a comment \"\"\" with quotes\nquery { viewer { login } }") },
+  -- string escapes: only the spec's; a \ before a line break or an unknown escape is refused
+  { false, '{"query":"query { a(x: \\"a\\\\\\nmutation { mergePullRequest(input: {}) { clientMutationId } } #\\") { b } }"}' },
+  { false, '{"query":"query { a(x: \\"a\\\\q\\") { b } }"}' },
+  { false, '{"query":"query { a(x: \\"a\\\\u00g1\\") { b } }"}' },
+  { true,  '{"query":"query { a(x: \\"a\\\\u0041 \\\\n \\\\\\\\ \\\\/ \\\\\\" b\\") { b } }"}' },
+  -- a quote run in a variable is JSON data, not GraphQL: still allowed
+  { true,  '{"query":"mutation($i: AddCommentInput!) { addComment(input: $i) { clientMutationId } }","variables":{"i":{"body":"\\\"\\\"\\\" quotes \\\"\\\"\\\"\\\"\\\""}}}' },
   { false, j("mutation { __typename }") },
   { false, j("mutation { }") },
   { false, j("type Query { a: Int }") },

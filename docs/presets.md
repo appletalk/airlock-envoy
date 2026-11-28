@@ -132,6 +132,13 @@ Both GitHub presets run a check on that route (`install/github-graphql.lua`):
 - Refused: `mergePullRequest`, review approval, ref and branch-protection changes.
 - Also refused: any body it can't read for certain, a query string, a Content-Type other than
   JSON, a compressed body, and any error while checking.
+- A `"""` anywhere in the document (a block string) is refused, and so is a string escape the
+  GraphQL spec doesn't define (such as `\` before a line break). GraphQL lexers disagree on where
+  a block string ends (some take a run of 4 or 5 quotes as the closing), so a document could read
+  as a query here and carry a mutation upstream. gh's own commands send neither: user text such
+  as a PR body travels in `variables`, which is JSON, and is allowed whatever quotes it holds. A
+  hand-written `gh api graphql -f query=...` with a block string gets a 403; pass the text as a
+  variable (`-f body=...`, used as `$body`) instead.
 - Every other `/graphql` form (any method, case or suffix) is refused.
 
 LuaJIT's compiler is off: the unit's `MemoryDenyWriteExecute` would make it panic Envoy.

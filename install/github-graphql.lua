@@ -3,8 +3,9 @@
 -- every mutation in it asks for top-level fields on the route's allowlist below (the route's
 -- metadata names it; none, or an unknown one, refuses); queries pass. Default deny: a body this
 -- can't read for certain (not one JSON object, no single string "query", a GraphQL document
--- that doesn't tokenize, a subscription, a fragment on Mutation or a spread at a mutation's
--- top level, schema definitions) is refused. Plain Lua 5.1 (LuaJIT, as in Envoy), no modules. Any error while
+-- that doesn't tokenize, a """ anywhere in it, a string escape outside the spec's fixed-width
+-- set, a subscription, a fragment on Mutation or a spread at a mutation's top level, schema
+-- definitions) is refused. Plain Lua 5.1 (LuaJIT, as in Envoy), no modules. Any error while
 -- checking refuses the request too (envoy_on_request runs the check under pcall).
 
 -- Envoy's unit sets MemoryDenyWriteExecute, so LuaJIT can't compile hot code: a hot loop would
@@ -208,18 +209,22 @@ local function tokenize(s)
     elseif c == "#" then
       local e = s:find("[\r\n]", i); i = e and e + 1 or n + 1
     elseif s:sub(i, i + 2) == '"""' then
-      local j = i + 3
-      while true do
-        local e = s:find('"""', j, true); if not e then return nil end
-        if s:sub(e - 1, e - 1) == "\\" then j = e + 3 else i = e + 3; break end
-      end
-      t[#t + 1] = { k = "str" }
+      -- Block strings are refused, not lexed: GraphQL servers disagree on where one ends (some
+      -- lexers take a run of 4 or 5 quotes as the closing), so a document can read as a query
+      -- here and as a mutation upstream. gh never sends one; user text travels in variables.
+      return nil
     elseif c == '"' then
       local j = i + 1
       while true do
         local d = s:sub(j, j)
         if d == "" or d == "\n" or d == "\r" then return nil end
-        if d == "\\" then j = j + 2
+        if d == "\\" then
+          -- Only the spec's fixed-width escapes: a lexer that recovers from a bad one (say a \
+          -- before a line break) could end the string early and read what follows as live GraphQL.
+          local e = s:sub(j + 1, j + 1)
+          if e:match('^["\\/bfnrt]$') then j = j + 2
+          elseif e == "u" and s:sub(j + 2, j + 5):match("^%x%x%x%x$") then j = j + 6
+          else return nil end
         elseif d == '"' then break
         else j = j + 1 end
       end
@@ -376,6 +381,7 @@ end
 function M.check_document(doc, rules, vars, projects)
   local ALLOWED = ALLOWLISTS[rules or ""]
   if not ALLOWED then return "no GraphQL allowlist for rules '" .. tostring(rules) .. "'" end
+  if doc:find('"""', 1, true) then return 'a block string (""") in the GraphQL document' end
   local t = tokenize(doc)
   if not t then return "the GraphQL document does not tokenize (or has over " .. MAX_TOKENS .. " tokens)" end
   if #t == 0 then return "empty GraphQL document" end
