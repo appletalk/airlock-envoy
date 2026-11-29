@@ -125,7 +125,8 @@ if [ -n "${OLD_REPO:-}" ]; then
   UPGRADE_SITE=(--site /root/new-site.conf --yes)
 fi
 echo "== $distro: install-service.sh"
-out="$(x /repo/install/install-service.sh client "${UPGRADE_SITE[@]}" 2>&1)"
+out="$(x /repo/install/install-service.sh client "${UPGRADE_SITE[@]}" 2>&1)" \
+  || { printf '%s\n' "$out"; echo "FAIL install-service.sh exited non-zero (its output above)"; exit 1; }
 printf '%s\n' "$out"
 ck "install-service.sh warns that it takes no client user any more, and goes on" '[[ "$out" == *"takes no client user any more (ignored: client)"* ]]'
 echo "== $distro: checks"
