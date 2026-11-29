@@ -709,6 +709,14 @@ ck "mint: the timer enabled, a token minted under the unit's sandbox, live in th
 ck "mint: the token files the mint account's, group airlock-envoy 0640; no token under /etc" \
    '[ -z "$(x find /run/airlock-envoy-mint/tokens -name "*.yaml" ! -user airlock-envoy-mint)" ] && [ -z "$(x find /run/airlock-envoy-mint/tokens -name "*.yaml" ! -group airlock-envoy)" ] \
     && [ -z "$(x find /run/airlock-envoy-mint/tokens -name "*.yaml" ! -perm 0640)" ] && ! x grep -rq ghs_ /etc'
+# install-service.sh's pre-check runs the checkout's apply --check, and a checkout may sit where the
+# mint account can't reach (a home directory others can't enter): the App lines are still checked,
+# by this version's minter from a root-owned copy, and nothing of the copy is left behind.
+x sh -c 'install -d -m 0700 /root/co && cp -a /repo/install /root/co/'
+out="$(x /root/co/install/airlock-envoy-apply --check 2>&1)" && rc=0 || rc=$?
+ck "mint: --check from a checkout the mint account can't enter still runs the App check (rc $rc)" \
+   '[ "$rc" = 0 ] && [[ "$out" == *"GitHub Apps (airlock-envoy-mint check)"* ]] && [[ "$out" != *"Permission denied"* ]] && [ -z "$(x find /run/airlock-envoy-mint -maxdepth 1 -name ".check*")" ]'
+x rm -rf /root/co
 r="$(kreq "http://$KIP/repos/example-org/p")"
 ck "mint: a pass-key App not unlocked: 423 from Envoy: got $(tail -1 <<< "$r")" '[ "$(tail -1 <<< "$r")" = 423 ] && [[ "$r" == *"credential t-papp is locked"* ]]'
 x sh -c 'printf "t-papp %s\n" "$(base64 -w0 < /root/k/app.pem)" | airlock-envoy-cred receive' >/dev/null
