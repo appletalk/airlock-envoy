@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1180 580" width="1180" height="580" role="img" aria-label="A box with no network reaches out only through its Unix socket. airlock-envoy on the host sends each request one of three ways or refuses it: a tunnel to exact hosts, plain HTTP (adding a credential where it holds one, or to a local service's socket), or web to the public internet through a second Envoy whose kernel filter refuses private addresses.">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1180 580" width="1180" height="580" role="img" aria-label="A box with no network reaches out only through its Unix socket. airlock-envoy on the host sends each request one of three ways or refuses it: a tunnel to exact hosts, plain HTTP (adding a credential where it holds one, or to a local service's socket), or web to the public internet through a second Envoy, on its own account (it can't read the credentials), whose kernel filter refuses private addresses.">
 <defs>
 <marker id="a-box" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#94a3b8"/></marker>
 <marker id="a-envoy" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#6366f1"/></marker>
@@ -37,11 +37,11 @@
 <path d="M384,264 C396.0,264 396.0,153 408,153" fill="none" stroke="#2563eb" stroke-width="2.2" stroke-linecap="round" marker-end="url(#a-blue)"/>
 <rect x="410" y="210" width="400" height="74" rx="14" fill="#d1fae5" stroke="#059669" stroke-width="2"/>
 <text x="610.0" y="243.5" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" font-weight="700" fill="#064e3b" text-anchor="middle">Plain HTTP + credential</text>
-<text x="610.0" y="263.5" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#475569" text-anchor="middle">method and path rules, Envoy opens the TLS</text>
+<text x="610.0" y="263.5" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#475569" text-anchor="middle">method and path rules, Envoy opens the TLS (or a socket)</text>
 <path d="M384,264 C396.0,264 396.0,247 408,247" fill="none" stroke="#059669" stroke-width="2.2" stroke-linecap="round" marker-end="url(#a-green)"/>
 <rect x="410" y="304" width="400" height="74" rx="14" fill="#fef3c7" stroke="#d97706" stroke-width="2"/>
 <text x="610.0" y="337.5" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" font-weight="700" fill="#78350f" text-anchor="middle">web</text>
-<text x="610.0" y="357.5" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#475569" text-anchor="middle">any public host name, through the web Envoy</text>
+<text x="610.0" y="357.5" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#475569" text-anchor="middle">any public host on 443, by the web Envoy (own account)</text>
 <path d="M384,264 C396.0,264 396.0,341 408,341" fill="none" stroke="#d97706" stroke-width="2.2" stroke-linecap="round" marker-end="url(#a-amber)"/>
 <rect x="410" y="400" width="400" height="58" rx="14" fill="#fee2e2" stroke="#dc2626" stroke-width="2"/>
 <text x="610.0" y="425.5" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" font-weight="700" fill="#7f1d1d" text-anchor="middle">anything else</text>
