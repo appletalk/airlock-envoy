@@ -397,7 +397,7 @@ if [ "$enforced" = 0 ]; then
   cfg="$(x sha256sum /etc/airlock-envoy/envoy.yaml)"
   ck "web: kernel filter not enforced here, so the web Envoy refuses to start and apply fails" '! x airlock-envoy-apply >/dev/null 2>&1'
   ck "...and nothing is left half set up: unit off, no web config or drop-in, main config unchanged" \
-     '[ "$(x systemctl is-active airlock-envoy-web)" != active ] && [ "$(x systemctl is-enabled airlock-envoy-web 2>/dev/null)" != enabled ] && ! x test -e /etc/airlock-envoy/envoy-web.yaml && ! x test -e "$D" && [ "$(x sha256sum /etc/airlock-envoy/envoy.yaml)" = "$cfg" ]'
+     '[ "$(x systemctl is-active airlock-envoy-web)" != active ] && [ "$(x systemctl is-enabled airlock-envoy-web 2>/dev/null)" != enabled ] && ! x test -e /etc/airlock-envoy-web/envoy.yaml && ! x test -e "$D" && [ "$(x sha256sum /etc/airlock-envoy/envoy.yaml)" = "$cfg" ]'
   ck "...and the journal says why" 'x journalctl -u airlock-envoy-web --no-pager | grep -q "kernel IP filter is not enforced"'
   # From here on, test the rest with the check skipped (root's drop-in, as documented).
   x sh -c 'mkdir -p /etc/systemd/system/airlock-envoy-web.service.d && printf "[Service]\nEnvironment=AIRLOCK_ENVOY_WEB_FILTER_CHECK=skip\n" > /etc/systemd/system/airlock-envoy-web.service.d/test-skip.conf && systemctl daemon-reload'
@@ -406,8 +406,8 @@ else
 fi
 x airlock-envoy-apply >/dev/null
 ck "web: airlock-envoy-web active and enabled" '[ "$(x systemctl is-active airlock-envoy-web)" = active ] && [ "$(x systemctl is-enabled airlock-envoy-web)" = enabled ]'
-ck "web: envoy-web.yaml root:airlock-envoy 0640, drop-in root:root 0644" \
-   '[ "$(x stat -c %U:%G:%a /etc/airlock-envoy/envoy-web.yaml)" = root:airlock-envoy:640 ] && [ "$(x stat -c %U:%G:%a "$D")" = root:root:644 ]'
+ck "web: its config root:airlock-envoy-web 0640 in its own 0750 directory, drop-in root:root 0644" \
+   '[ "$(x stat -c %U:%G:%a /etc/airlock-envoy-web/envoy.yaml)" = root:airlock-envoy-web:640 ] && [ "$(x stat -c %U:%G:%a /etc/airlock-envoy-web)" = root:airlock-envoy-web:750 ] && [ "$(x stat -c %U:%G:%a "$D")" = root:root:644 ] && ! x test -e /etc/airlock-envoy/envoy-web.yaml'
 ns="$(x awk '$1 == "nameserver" { print $2; exit }' /etc/resolv.conf)"
 ck "web: the drop-in denies the site's networks and allows the resolver ($ns) exactly" \
    'x grep -qx "IPAddressDeny=192.0.3.0/24" "$D" && x grep -qx "IPAddressDeny=2001:db9::/32" "$D" && x grep -qE "^IPAddressAllow=$ns/(32|128)$" "$D"'
@@ -418,6 +418,31 @@ ck "web: systemd applies exactly the unit's built-in list plus the site's ($(wc 
 ck "web: the main Envoy's sockets are out of the web unit's sight" \
    'x systemctl show -p InaccessiblePaths --value airlock-envoy-web | grep -q /run/airlock-envoy-internal'
 ck "web: a socket for the profile in the web Envoy" 'x test -S /run/airlock-envoy-web/extra.sock'
+# Its own account. The main Envoy reaches the profile sockets through that account's group,
+# and nothing the other way: the web account can't read the main Envoy's config, credentials
+# or access log, nor its open files through /proc. Each denial is tried as the web account
+# itself, outside the unit (so the account's file modes are what's tested, not InaccessiblePaths),
+# next to the same read as the main Envoy's account, which must work (or the test proves nothing).
+wpid="$(x systemctl show -p MainPID --value airlock-envoy-web)"
+mpid="$(x systemctl show -p MainPID --value airlock-envoy)"
+wgid="$(x id -g airlock-envoy-web)"
+ck "web: the web Envoy runs as airlock-envoy-web, the main Envoy as airlock-envoy with the web group" \
+   '[ "$(x stat -c %U "/proc/$wpid")" = airlock-envoy-web ] && [ "$(x stat -c %U "/proc/$mpid")" = airlock-envoy ] && x awk -v g="$wgid" '"'"'$1 == "Groups:" { for (i = 2; i <= NF; i++) if ($i == g) f = 1 } END { exit !f }'"'"' "/proc/$mpid/status"'
+ck "web: sockets: directory airlock-envoy-web 0750, profile socket 0660, admin 0600" \
+   '[ "$(x stat -c %U:%G:%a /run/airlock-envoy-web)" = airlock-envoy-web:airlock-envoy-web:750 ] && [ "$(x stat -c %U:%G:%a /run/airlock-envoy-web/extra.sock)" = airlock-envoy-web:airlock-envoy-web:660 ] && [ "$(x stat -c %a /run/airlock-envoy-web/admin.sock)" = 600 ]'
+x sh -c 'printf "%s\n" "secret: INSTALL-TEST-WEB-DENY" > /etc/airlock-envoy/credentials/t-webdeny.yaml && chown root:airlock-envoy /etc/airlock-envoy/credentials/t-webdeny.yaml && chmod 0640 /etc/airlock-envoy/credentials/t-webdeny.yaml'
+afd="$(x find "/proc/$mpid/fd" -lname /var/log/airlock-envoy/access.jsonl -printf %f -quit)"
+# shellcheck disable=SC2329  # run in the ck conditions (eval)
+as() { local u=$1; shift; x setpriv --reuid="$(x id -u "$u")" --regid="$(x id -g "$u")" --init-groups -- "$@" >/dev/null 2>&1; }
+ck "web: the main Envoy's account can read its config, a credential, the access log (fd $afd) and its /proc: the denials below mean something" \
+   '[ -n "$afd" ] && as airlock-envoy cat /etc/airlock-envoy/envoy.yaml && as airlock-envoy cat /etc/airlock-envoy/credentials/t-webdeny.yaml && as airlock-envoy ls "/proc/$mpid/fd"'
+ck "web: the web account can't read the main config, a credential, the access log, the main Envoy's fd table or its held-open access log" \
+   '! as airlock-envoy-web cat /etc/airlock-envoy/envoy.yaml && ! as airlock-envoy-web cat /etc/airlock-envoy/credentials/t-webdeny.yaml && ! as airlock-envoy-web ls /etc/airlock-envoy/credentials && ! as airlock-envoy-web cat /var/log/airlock-envoy/access.jsonl && ! as airlock-envoy-web ls "/proc/$mpid/fd" && ! as airlock-envoy-web cat "/proc/$mpid/fd/$afd" && ! as airlock-envoy-web cat "/proc/$mpid/environ"'
+ck "web: ...nor reach a main Envoy socket (its admin)" \
+   '! as airlock-envoy-web curl -s --max-time 3 --unix-socket /run/airlock-envoy-internal/admin.sock http://localhost/ready'
+x rm -f /etc/airlock-envoy/credentials/t-webdeny.yaml
+ck "web: the unit hides the main Envoy's paths too (a second layer)" \
+   'ip="$(x systemctl show -p InaccessiblePaths --value airlock-envoy-web)"; for p in /run/airlock-envoy-internal /run/airlock-envoy-cred /run/airlock-envoy-mint /etc/airlock-envoy /var/log/airlock-envoy /var/lib/airlock-envoy; do [[ " $ip " == *"$p"* ]] || exit 1; done'
 E2=$E
 r="$(tunnel "$E2" example.com example.org example.net git.example.net 1.1.1.1)"
 ck "web: exact entry, web host, internal names, IP literal: got '$r'" '[ "$r" = "200 200 403 403 403" ]'
@@ -425,6 +450,27 @@ r="$(x runuser -u client -- bash -c 'socat TCP-LISTEN:3128,bind=127.0.0.1,reusea
   until grep -q ":0C38 00000000:0000 0A" /proc/net/tcp; do sleep 0.01; done
   curl -s -o /dev/null -w "%{http_code}" -x http://127.0.0.1:3128 https://example.org/; kill %1; wait' "$E2" 2>/dev/null)"
 ck "web: TLS really gets through (an HTTP status from example.org, not just the CONNECT): got '$r'" '[[ "$r" =~ ^[1-5][0-9][0-9]$ ]]'
+sleep 1.5   # --file-flush-interval-msec 1000
+ck "web: its log is /var/log/airlock-envoy-web/web.jsonl (airlock-envoy-web 0600, lines in it), none in the main Envoy's directory" \
+   '[ "$(x stat -c %U:%G:%a /var/log/airlock-envoy-web/web.jsonl)" = airlock-envoy-web:airlock-envoy-web:600 ] && x grep -q example.org /var/log/airlock-envoy-web/web.jsonl && ! x test -e /var/log/airlock-envoy/web.jsonl'
+# Its rotation, as its own account (logrotate's su airlock-envoy-web), and the web Envoy reopens.
+x mkdir -p /etc/systemd/system/airlock-envoy-logrotate.service.d
+x sh -c 'printf "[Service]\nExecStart=\nExecStart=/usr/sbin/logrotate -f --state /var/lib/airlock-envoy/logrotate.status /etc/airlock-envoy/logrotate.conf\n" > /etc/systemd/system/airlock-envoy-logrotate.service.d/test.conf'
+x systemctl daemon-reload; rotate
+wrot="$(x sh -c 'ls /var/log/airlock-envoy-web/ | grep -E "^web\.jsonl-[0-9]{8}T[0-9]{6}Z$" | head -1')"
+r="$(tunnel "$E2" example.org)"; sleep 1.5
+ck "web: logrotate rotates its log as airlock-envoy-web 0600 ('$wrot'), and the web Envoy writes a new one: got '$r'" \
+   '[ -n "$wrot" ] && [ "$(x stat -c %U:%a "/var/log/airlock-envoy-web/$wrot")" = airlock-envoy-web:600 ] && [ "$(x systemctl show -p Result --value airlock-envoy-logrotate.service)" = success ] && [ "$r" = 200 ] && x grep -q example.org /var/log/airlock-envoy-web/web.jsonl && [ "$(x stat -c %U:%a /var/log/airlock-envoy-web/web.jsonl)" = airlock-envoy-web:600 ]'
+x rm -rf /etc/systemd/system/airlock-envoy-logrotate.service.d; x systemctl daemon-reload
+# The upgrade from a version before the web account: its log and rotated ones in the main
+# Envoy's directory, its config in /etc/airlock-envoy. install-service.sh moves the logs (owner
+# and all, nothing lost) and the apply removes the old config.
+x sh -c 'echo "{\"old\":1}" > /var/log/airlock-envoy/web.jsonl && echo "{\"old\":2}" > /var/log/airlock-envoy/web.jsonl-20261101T000000Z && chown airlock-envoy:airlock-envoy /var/log/airlock-envoy/web.jsonl* && chmod 0600 /var/log/airlock-envoy/web.jsonl* && cp /etc/airlock-envoy-web/envoy.yaml /etc/airlock-envoy/envoy-web.yaml'
+x mv /var/log/airlock-envoy-web/web.jsonl /var/log/airlock-envoy-web/web.jsonl-20261102T000000Z
+x /repo/install/install-service.sh >/dev/null 2>&1 && rc=0 || rc=$?
+r="$(tunnel "$E2" example.org)"
+ck "web upgrade: the old log and a rotated one move to /var/log/airlock-envoy-web as the web account's, the old config goes, web works: got '$r'" \
+   '[ "$rc" = 0 ] && ! x test -e /var/log/airlock-envoy/web.jsonl && ! x test -e /var/log/airlock-envoy/web.jsonl-20261101T000000Z && x grep -q "\"old\":2" /var/log/airlock-envoy-web/web.jsonl-20261101T000000Z && [ "$(x stat -c %U:%a /var/log/airlock-envoy-web/web.jsonl-20261101T000000Z)" = airlock-envoy-web:600 ] && x test -e /var/log/airlock-envoy-web/web.jsonl-20261102T000000Z && ! x test -e /etc/airlock-envoy/envoy-web.yaml && [ "$(x systemctl is-active airlock-envoy-web)" = active ] && [ "$r" = 200 ]'
 r="$(tunnel "$S" example.org)"
 ck "web: the c-anthropic listener has no web: got '$r'" '[ "$r" = 403 ]'
 out="$(x airlock-envoy-apply --status)"
@@ -436,33 +482,33 @@ r="$(tunnel "$E2" example.org)"
 ck "web: --start brings it back: got '$r'" '[ "$(x systemctl is-active airlock-envoy-web)" = active ] && [ "$r" = 200 ]'
 # A web config Envoy validates but will not start with: the previous one comes back.
 x sh -c 'real="$(readlink -f /usr/local/bin/envoy)"; printf "%s\n" "#!/bin/sh" \
-  "case \" \$* \" in *\" --mode validate \"*) ;; *envoy-web.yaml*) grep -q nostartweb /etc/airlock-envoy/envoy-web.yaml && exit 1 ;; esac" \
+  "case \" \$* \" in *\" --mode validate \"*) ;; */etc/airlock-envoy-web/envoy.yaml*) grep -q nostartweb /etc/airlock-envoy-web/envoy.yaml && exit 1 ;; esac" \
   "exec $real \"\$@\"" > /usr/local/bin/envoy.wrap && chmod 0755 /usr/local/bin/envoy.wrap && mv /usr/local/bin/envoy /usr/local/bin/envoy.real && mv /usr/local/bin/envoy.wrap /usr/local/bin/envoy'
-wcfg="$(x sha256sum /etc/airlock-envoy/envoy-web.yaml)"
+wcfg="$(x sha256sum /etc/airlock-envoy-web/envoy.yaml)"
 x sh -c 'printf "%s\n" "internal-name nostartweb.example" >> /etc/airlock-envoy/site.conf'
 ck "web: a web config Envoy will not start with: apply fails and says so" '! x airlock-envoy-apply >/dev/null 2>&1'
 r="$(tunnel "$E2" example.org)"
 ck "...and the previous web config is back and running: got '$r'" \
-   '[ "$(x sha256sum /etc/airlock-envoy/envoy-web.yaml)" = "$wcfg" ] && [ "$(x systemctl is-active airlock-envoy-web)" = active ] && [ "$r" = 200 ]'
+   '[ "$(x sha256sum /etc/airlock-envoy-web/envoy.yaml)" = "$wcfg" ] && [ "$(x systemctl is-active airlock-envoy-web)" = active ] && [ "$r" = 200 ]'
 x mv -f /usr/local/bin/envoy.real /usr/local/bin/envoy
 site "extra @anthropic example.com:443 web" "client extra client" "internal-name example.net" "internal-net 192.0.3.0/24 2001:db9::/32"
 x airlock-envoy-apply >/dev/null
 # Web dropped in the same apply as a main config Envoy won't start: the main Envoy rolls back
 # to a config that still routes web, so web must still be there.
 x sh -c 'real="$(readlink -f /usr/local/bin/envoy)"; printf "%s\n" "#!/bin/sh" \
-  "case \" \$* \" in *\" --mode validate \"*) ;; *envoy.yaml*) grep -q nostart /etc/airlock-envoy/envoy.yaml && exit 1 ;; esac" \
+  "case \" \$* \" in *\" --mode validate \"*) ;; */etc/airlock-envoy/envoy.yaml*) grep -q nostart /etc/airlock-envoy/envoy.yaml && exit 1 ;; esac" \
   "exec $real \"\$@\"" > /usr/local/bin/envoy.wrap && chmod 0755 /usr/local/bin/envoy.wrap && mv /usr/local/bin/envoy /usr/local/bin/envoy.real && mv /usr/local/bin/envoy.wrap /usr/local/bin/envoy'
 site "extra @anthropic example.com:443" "nostart @anthropic" "client extra client" "client nostart client"
 ck "web dropped with a main config that won't start: apply fails" '! x airlock-envoy-apply >/dev/null 2>&1'
 r="$(tunnel "$E2" example.org)"
 ck "...and web is still up, as the rolled-back main config expects: got '$r'" \
-   '[ "$(x systemctl is-active airlock-envoy-web)" = active ] && x test -e /etc/airlock-envoy/envoy-web.yaml && [ "$r" = 200 ]'
+   '[ "$(x systemctl is-active airlock-envoy-web)" = active ] && x test -e /etc/airlock-envoy-web/envoy.yaml && [ "$r" = 200 ]'
 x mv -f /usr/local/bin/envoy.real /usr/local/bin/envoy
 site "extra @anthropic example.com:443" "client extra client"
 x airlock-envoy-apply >/dev/null
 r="$(tunnel "$E2" example.com example.org)"
 ck "web removed from the site file: unit stopped and disabled, config and drop-in gone: got '$r'" \
-   '[ "$(x systemctl is-active airlock-envoy-web)" != active ] && [ "$(x systemctl is-enabled airlock-envoy-web 2>/dev/null)" != enabled ] && ! x test -e /etc/airlock-envoy/envoy-web.yaml && ! x test -e "$D" && [ "$r" = "200 403" ]'
+   '[ "$(x systemctl is-active airlock-envoy-web)" != active ] && [ "$(x systemctl is-enabled airlock-envoy-web 2>/dev/null)" != enabled ] && ! x test -e /etc/airlock-envoy-web/envoy.yaml && ! x test -e "$D" && [ "$r" = "200 403" ]'
 
 # Plain HTTP with a credential: the helper, apply's checks, injection, and no secret in sight.
 httpget() {  # httpget <socket> <url>: a plain-HTTP request through a box socket, as $TUSER
@@ -773,14 +819,14 @@ ck "...and an apply of the old site puts them back for their users" '[ "$(TUSER=
 # A move whose main config Envoy won't start: the previous config comes back, and with it the
 # moved socket for its old user (and web, which came with the move, goes again).
 x sh -c 'real="$(readlink -f /usr/local/bin/envoy)"; printf "%s\n" "#!/bin/sh" \
-  "case \" \$* \" in *\" --mode validate \"*) ;; *envoy.yaml*) grep -q nostart /etc/airlock-envoy/envoy.yaml && exit 1 ;; esac" \
+  "case \" \$* \" in *\" --mode validate \"*) ;; */etc/airlock-envoy/envoy.yaml*) grep -q nostart /etc/airlock-envoy/envoy.yaml && exit 1 ;; esac" \
   "exec $real \"\$@\"" > /usr/local/bin/envoy.wrap && chmod 0755 /usr/local/bin/envoy.wrap && mv /usr/local/bin/envoy /usr/local/bin/envoy.real && mv /usr/local/bin/envoy.wrap /usr/local/bin/envoy'
 site "http httpbin.org@o rules any credential o-cred" "extra @anthropic example.com:443 http://httpbin.org@o web" "client extra other" \
   "o-x @anthropic example.org:443" "client o-x client" "nostart @anthropic" "client nostart client"
 r=0; x airlock-envoy-apply >/dev/null 2>&1 || r=$?
 rc_="$(httpget "$E" http://httpbin.org/anything/rb | sed -n 's/.*"Authorization": "\([^"]*\)".*/\1/p')"
 ck "a move rolled back (main Envoy won't start): each socket back for its old user, its old credential ('$rc_'), web gone again" \
-   '[ "$r" != 0 ] && [ "$rc_" = "Bearer INSTALL-TEST-SECRET-3" ] && [ "$(TUSER=other tunnel "$O" example.org)" = 200 ] && [ "$(x systemctl is-enabled airlock-envoy-proxy@extra.socket)" = enabled ] && ! x test -e /etc/airlock-envoy/envoy-web.yaml && [ "$(x systemctl is-active airlock-envoy-web)" != active ]'
+   '[ "$r" != 0 ] && [ "$rc_" = "Bearer INSTALL-TEST-SECRET-3" ] && [ "$(TUSER=other tunnel "$O" example.org)" = 200 ] && [ "$(x systemctl is-enabled airlock-envoy-proxy@extra.socket)" = enabled ] && ! x test -e /etc/airlock-envoy-web/envoy.yaml && [ "$(x systemctl is-active airlock-envoy-web)" != active ]'
 x mv -f /usr/local/bin/envoy.real /usr/local/bin/envoy
 back_to_base
 # A client inside another user's subordinate uids (whose rootless containers could become

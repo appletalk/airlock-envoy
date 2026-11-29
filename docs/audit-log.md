@@ -39,8 +39,9 @@ line came from Envoy without reading Envoy's directory, which Envoy's own accoun
 (a link planted there would steer whatever reads it). journald's rate limit per unit applies: in
 a flood it drops lines from the journal and logs that it did; the files keep every line.
 
-The web Envoy logs to `/var/log/airlock-envoy/web.jsonl`: profile, server name, chain and
-upstream address.
+The web Envoy logs to `/var/log/airlock-envoy-web/web.jsonl`, as its own account
+(`airlock-envoy-web`, which can't read or write the access log): profile, server name, chain
+and upstream address.
 
 ## The HTTP listener (one per box socket)
 

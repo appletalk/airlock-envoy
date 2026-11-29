@@ -47,6 +47,11 @@ uid_min="$(awk '$1 == "UID_MIN" { print $2 }' /etc/login.defs 2>/dev/null)"
   || { echo "airlock-envoy exists as a login account (uid $(id -u airlock-envoy)); remove it or rename it" >&2; exit 1; }
 [ "$(id -u airlock-envoy-mint)" -lt "${uid_min:-1000}" ] \
   || { echo "airlock-envoy-mint exists as a login account (uid $(id -u airlock-envoy-mint)); remove it or rename it" >&2; exit 1; }
+[ "$(id -u airlock-envoy-web)" -lt "${uid_min:-1000}" ] \
+  || { echo "airlock-envoy-web exists as a login account (uid $(id -u airlock-envoy-web)); remove it or rename it" >&2; exit 1; }
+# The main Envoy reaches the web sockets through the web account's group (sysusers' m line).
+[[ " $(id -nG airlock-envoy) " == *" airlock-envoy-web "* ]] \
+  || { echo "airlock-envoy is not in the airlock-envoy-web group after systemd-sysusers; add it (usermod -aG airlock-envoy-web airlock-envoy) and rerun" >&2; exit 1; }
 
 # Check the site file, if there is one, with this repo's airlock-envoy-apply before anything
 # else is installed: a file it rejects then leaves the running install as it was. A --site
@@ -105,6 +110,26 @@ install -D -m 0644 -o root -g root "$repo/install/git-protect.lua" /usr/local/sh
 install -d -m 0750 -o root -g airlock-envoy /etc/airlock-envoy/credentials
 # CAs for plain-HTTP hosts with their own (airlock-envoy-cred ca): not secret, root writes.
 install -d -m 0750 -o root -g airlock-envoy /etc/airlock-envoy/ca
+# The web Envoy's config (airlock-envoy-apply renders it): its account reads, root writes.
+install -d -m 0750 -o root -g airlock-envoy-web /etc/airlock-envoy-web
+# The web Envoy ran as airlock-envoy before it had its own account, with its log next to the
+# access log. Its log and the rotated ones move to its own directory, owned by its account, so
+# nothing of the record is lost (rotation ages them out as before); the web Envoy is stopped
+# first, so it writes no line to the old place meanwhile, and starts again with the apply below.
+shopt -s nullglob
+old_web=(/var/log/airlock-envoy/web.jsonl /var/log/airlock-envoy/web.jsonl-*)
+shopt -u nullglob
+if [ ${#old_web[@]} -gt 0 ]; then
+  systemctl stop airlock-envoy-web.service 2>/dev/null || true
+  install -d -m 0750 -o airlock-envoy-web -g airlock-envoy-web /var/log/airlock-envoy-web
+  for f in "${old_web[@]}"; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    t="/var/log/airlock-envoy-web/${f##*/}"
+    [ ! -e "$t" ] || { echo "$t exists already; $f stays where it is (move it by hand)" >&2; continue; }
+    mv "$f" "$t" && chown airlock-envoy-web:airlock-envoy-web "$t" && chmod 0600 "$t"
+  done
+  echo "==> The web Envoy's log is now /var/log/airlock-envoy-web/web.jsonl (moved ${#old_web[@]} file(s))"
+fi
 
 # airlock-envoy-web is enabled and started by airlock-envoy-apply, only while a listener lists web.
 # airlock-envoy-cred-expire.timer is started by airlock-envoy-cred unlock, and stopped when it locks.

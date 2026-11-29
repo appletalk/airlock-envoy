@@ -42,7 +42,7 @@ done
 if [ "$web" = 1 ]; then
   podman run -d --rm --name airlock-envoy-web-spike --network pasta \
     --cap-drop all --security-opt no-new-privileges --read-only \
-    -e ENVOY_UID=0 -v ./run/web:/run/airlock-envoy-web:z -v ./run:/var/log/airlock-envoy:z \
+    -e ENVOY_UID=0 -v ./run/web:/run/airlock-envoy-web:z -v ./run:/var/log/airlock-envoy-web:z \
     "$image" -c /run/airlock-envoy-web/envoy-web.yaml --disable-hot-restart --file-flush-interval-msec 100 --log-level warn >/dev/null
 fi
 podman run -d --rm --name airlock-envoy-spike --network "$net" \

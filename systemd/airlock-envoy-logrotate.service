@@ -6,8 +6,9 @@ ConditionPathIsDirectory=/var/log/airlock-envoy
 
 [Service]
 Type=oneshot
-# logrotate runs as root and, by the config's `su`, does the file work as airlock-envoy. Its
-# own state file, apart from the distribution's logrotate run.
+# logrotate runs as root and, by the config's `su`, does the file work as the account that
+# writes each log (airlock-envoy, airlock-envoy-web). Its own state file, apart from the
+# distribution's logrotate run.
 # Both Envoys reopen their logs first: if a postrotate reopen failed before, Envoy would still
 # be writing the rotated file, its new log would stay empty, and notifempty would stop every
 # later rotation. Asking each run heals that; a reopen with nothing rotated is harmless.
@@ -23,7 +24,7 @@ NoNewPrivileges=yes
 # su, create (chown), and reaching the service account's 0750/0700 directories as root.
 CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH
 ProtectSystem=strict
-ReadWritePaths=-/var/log/airlock-envoy
+ReadWritePaths=-/var/log/airlock-envoy -/var/log/airlock-envoy-web
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes

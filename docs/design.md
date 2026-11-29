@@ -54,10 +54,22 @@ The other units:
   bounded capability set (file ownership and access, and `SETUID`/`SETGID`, for what they run
   as other accounts), no network (`PrivateNetwork`, Unix sockets only), and a read-only system
   but for their own paths (the expiry: `/run/airlock-envoy-cred` and `/run/airlock-envoy-mint`;
-  logrotate: `/var/log/airlock-envoy` and its state in `/var/lib/airlock-envoy`).
+  logrotate: `/var/log/airlock-envoy`, `/var/log/airlock-envoy-web` and its state in
+  `/var/lib/airlock-envoy`).
 
-The web Envoy cannot reach the main Envoy's sockets (`InaccessiblePaths`), so a compromised web
-Envoy can't use the main one's listeners to get around its filter.
+The web Envoy is the one process that talks to the public internet, so it runs as its own
+account, `airlock-envoy-web`, not the main Envoy's. That account reads only its own config
+(`/etc/airlock-envoy-web/`) and writes only its own log (`/var/log/airlock-envoy-web/`): the main
+Envoy's config, credentials (`/etc/airlock-envoy/credentials`, `/run/airlock-envoy-cred`), App
+tokens and access log are closed to it by their modes. Being another account matters for
+`/proc` too: on the same account, opening `/proc/<main pid>/fd/<n>` would reopen whatever the
+main Envoy holds open (its access log) past any path a unit hides. The main Envoy's account is
+the one member of the web account's group, which is how it reaches the web sockets (0660 in a
+0750 directory); nothing gives the web account anything of the main Envoy's.
+
+On top of the modes, the web unit's `InaccessiblePaths` takes the main Envoy's sockets, config,
+credentials, log and state, and the minting's, out of its view: so a compromised web Envoy can
+neither read them nor use the main one's listeners to get around its filter.
 
 ## How a tunnel decides
 
@@ -103,8 +115,10 @@ without a request).
 2. **In the web Envoy**, each web profile has its own listener, so its own DNS cache (one profile
    filling it doesn't stall another) and its own name in the web log. The filter chain is picked
    from the TLS server name **before any filter runs**: an internal name, no name, an IP literal
-   or a name without a dot gets no chain that has an upstream, so nothing is dialled. The CONNECT
-   host and the server name may differ; each side checks its own.
+   or a name without a dot gets no chain that has an upstream, so nothing is dialled. So does one
+   of the profile's own plain-HTTP hosts (its `http://` entries, exact name): through web it would
+   be reached as raw TLS, around the rules its `http` line puts on it. The CONNECT host and the
+   server name may differ; each side checks its own.
 3. **Resolving and dialling.** Envoy resolves the server name itself, **IPv4 only** (A records),
    without resolv.conf search domains. It dials what DNS returns under the unit's kernel filter:
    - `IPAddressDeny` for every non-public range (built in) plus the site's `internal-net`;

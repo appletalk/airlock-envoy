@@ -166,7 +166,7 @@ That gives alice a socket at `/run/airlock-envoy/alice/infra.sock`. A fuller exa
 | `host:port` | CONNECT to exactly this host and port. Only TLS whose server name (SNI) is that host passes, so other sites on the same address are out of reach. |
 | `IPv4:port` | CONNECT to exactly this address and port. Only TLS with *no* server name passes. For hosts you run, not shared edges. |
 | `@name` | Everything listener `name` allows. It must be defined above. Built in: `anthropic` (`api.anthropic.com:443`, `platform.claude.com:443`). |
-| `web` | The public internet: any host name on port 443, through a separate Envoy whose kernel filter refuses every non-public address. Exact entries still win. |
+| `web` | The public internet: any host name on port 443, through a separate Envoy, on its own account, whose kernel filter refuses every non-public address. Exact entries still win; the listener's own `http://` hosts are refused as a server name there (they keep their rules). |
 | `http://<host>` | A plain-HTTP destination defined by an `http` line above (see [Plain HTTP](#plain-http-and-credentials)). |
 | `client <listener> <user>` | The one user whose boxes may connect. Its own line, anywhere in the file. |
 | `internal-name <domain>...` | Site-wide: names (and subdomains) `web` treats as internal, beyond the built-ins. |
@@ -279,7 +279,7 @@ It is site-wide and must come above any listener that uses it. A listener lists 
   they are, as with any host without a credential: the service itself decides what they mean.
   **Where the socket may be:**
   - not in Envoy's own directories (`/run/airlock-envoy/`, `/run/airlock-envoy-*`,
-    `/var/log/airlock-envoy`, which the web Envoy can write, `/etc/airlock-envoy*`,
+    `/var/log/airlock-envoy*`, `/etc/airlock-envoy*`,
     `/var/lib/airlock-envoy*`), under `/proc` or `/sys`, where Envoy's unit can't see (`/home`,
     `/root`, `/run/user`, `/tmp`, `/var/tmp`, `/dev`), nor a system service's (`/run/systemd`,
     `/run/dbus`: a box could write to the journal or the bus through it);
@@ -554,9 +554,9 @@ How the two socket layers make this work: [docs/design.md](docs/design.md#two-la
 | Log | What |
 |---|---|
 | `/var/log/airlock-envoy/access.jsonl` | The audit log: every allowed and refused request and tunnel, with the listener and user |
-| `/var/log/airlock-envoy/web.jsonl` | The web Envoy: profile, server name, chain, upstream address |
+| `/var/log/airlock-envoy-web/web.jsonl` | The web Envoy: profile, server name, chain, upstream address |
 
-Both are JSON lines, readable by root and the service account only. logrotate rotates each at
+Both are JSON lines, readable by root and the account that writes each only. logrotate rotates each at
 100 MiB or once a day (checked every 15 minutes, so a flood can still outgrow that between
 checks) and removes rotated files by age only, at a rotation once they are older than 180 days;
 nothing ships them anywhere yet.
@@ -620,10 +620,10 @@ path its rules don't allow), so boxed Claude can report the cause instead of gue
 | `/etc/airlock-envoy/logrotate.conf` | root, 0644 | Log rotation, run by its own timer (not `/etc/logrotate.d`) |
 | `/usr/local/share/airlock-envoy/github-graphql.lua`, `git-protect.lua`, `mcp-tools.lua` | root, 0644 | The GitHub GraphQL write check; the push check of `protect`; the MCP tool check |
 | `/var/lib/airlock-envoy/logrotate.status` | root | Log rotation's state |
-| `/etc/airlock-envoy/envoy-web.yaml` | root:airlock-envoy, 0640 | The web Envoy's config, while a listener lists `web` |
+| `/etc/airlock-envoy-web/envoy.yaml` | root:airlock-envoy-web, 0640 (dir 0750) | The web Envoy's config, while a listener lists `web` (before the web account: `/etc/airlock-envoy/envoy-web.yaml`, removed by apply) |
 | `/etc/systemd/system/airlock-envoy-web.service.d/site.conf` | root, 0644 | Web's kernel filter: the site's `internal-net`, the resolvers allowed |
-| `/run/airlock-envoy-web/<listener>.sock` | airlock-envoy (dir 0700) | The web Envoy's socket for each web profile (only the main Envoy connects) |
-| `/var/log/airlock-envoy/web.jsonl` | airlock-envoy, 0600 | The web Envoy's log |
+| `/run/airlock-envoy-web/<listener>.sock` | airlock-envoy-web, 0660 (dir 0750; admin.sock 0600) | The web Envoy's socket for each web profile: only the main Envoy connects, its account being the one member of the `airlock-envoy-web` group |
+| `/var/log/airlock-envoy-web/web.jsonl` | airlock-envoy-web, 0600 (dir 0750) | The web Envoy's log (before the web account it was in `/var/log/airlock-envoy`; `install-service.sh` moves it and the rotated ones) |
 
 ### Units
 
@@ -632,7 +632,7 @@ path its rules don't allow), so boxed Claude can report the cause instead of gue
 | `airlock-envoy.service` | The main Envoy; `airlock-envoy-cred boot` runs as root before it starts (locked pass credentials, App token files) |
 | `airlock-envoy-proxy@<listener>.socket` | A box socket, in its user's directory |
 | `airlock-envoy-proxy@<listener>.service` | `systemd-socket-proxyd`, relaying box connections to Envoy |
-| `airlock-envoy-web.service` | The web Envoy, enabled only while a listener lists `web` |
+| `airlock-envoy-web.service` | The web Envoy, as `airlock-envoy-web`, enabled only while a listener lists `web` |
 | `airlock-envoy-logrotate.timer`, `.service` | Every 15 minutes, logrotate with `/etc/airlock-envoy/logrotate.conf` and its own state (`/var/lib/airlock-envoy/`) |
 | `airlock-envoy-cred-expire.timer`, `.service` | Every 30 s while unlocked: locks at the deadline. Started by `unlock`, stopped by `lock` |
 | `airlock-envoy-mint.timer`, `.service` | Every 5 minutes, as `airlock-envoy-mint`: mints, renews and revokes App tokens. Enabled by apply while a line uses an App, and until every token is revoked after the last goes |

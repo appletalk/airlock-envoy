@@ -131,7 +131,9 @@ refuses "socket, over 107 characters"  "bad socket path"       "http x.example r
 refuses "socket in Envoy's runtime dir"  "airlock-envoy's own" 'http x.example rules any socket /run/airlock-envoy-internal/admin.sock\n'
 refuses "socket in the box sockets' dir" "airlock-envoy's own" 'http x.example rules any socket /run/airlock-envoy/t/a.sock\n'
 refuses "socket through /var/run"      "airlock-envoy's own"  'http x.example rules any socket /var/run/airlock-envoy-web/admin.sock\n'
-refuses "socket in Envoy's log dir (the web Envoy writes it)" "airlock-envoy's own" 'http x.example rules any socket /var/log/airlock-envoy/x.sock\n'
+refuses "socket in Envoy's log dir" "airlock-envoy's own" 'http x.example rules any socket /var/log/airlock-envoy/x.sock\n'
+refuses "socket in the web Envoy's log dir (it writes there)" "airlock-envoy's own" 'http x.example rules any socket /var/log/airlock-envoy-web/x.sock\n'
+refuses "socket in the web Envoy's config dir" "airlock-envoy's own" 'http x.example rules any socket /etc/airlock-envoy-web/x.sock\n'
 refuses "socket in Envoy's config dir" "airlock-envoy's own"   'http x.example rules any socket /etc/airlock-envoy/credentials/x.sock\n'
 refuses "socket through /proc/self/cwd"  "under /proc"          'http x.example rules any socket /proc/self/cwd/run/airlock-envoy-internal/admin.sock\n'
 refuses "socket under /sys"              "under /proc"          'http x.example rules any socket /sys/x.sock\n'
@@ -947,6 +949,42 @@ if [ "$(grep -c 'dns_lookup_family: V4_ONLY' <<< "$w")" = 2 ] && [ "$(grep -c 'n
    && ! grep -q 'airlock-envoy-web/r.sock' <<< "$w" && grep -q 'listener: "q"' <<< "$w"; then
   echo "ok   web Envoy: a listener, socket and IPv4-only cache per web profile, no search domains"
 else echo "FAIL web Envoy per-profile rendering"; fails=$((fails+1)); fi
+# Its own account: the profile sockets 0660 (the main Envoy reaches them through the web
+# account's group), the admin socket 0600, the log in its own directory, never the main one's.
+if [ "$(grep -c 'path: /run/airlock-envoy-web/[pq].sock, mode: 0660 }' <<< "$w")" = 2 ] \
+   && grep -q 'path: /run/airlock-envoy-web/admin.sock, mode: 0600 }' <<< "$w" \
+   && ! grep -qE 'mode: 0(666|664|644|606|604)' <<< "$w" \
+   && grep -q 'path: /var/log/airlock-envoy-web/web.jsonl' <<< "$w" && ! grep -q '/var/log/airlock-envoy/' <<< "$w"; then
+  echo "ok   web Envoy: profile sockets 0660, admin 0600, log in /var/log/airlock-envoy-web"
+else echo "FAIL web Envoy socket modes or log path"; fails=$((fails+1)); fi
+
+# A listener's plain-HTTP hosts are refused as a web server name on that listener (exactly, like
+# an internal name), so web can't reach one as raw TLS around its rules; other listeners, and IP
+# literals, are unaffected.
+printf 'http api.example.com rules github-api\nhttp 10.0.0.9:6443 rules kubernetes-read\np @anthropic web http://api.example.com http://10.0.0.9\nq web\nclient p t\nclient q t\n' > "$work/site"
+w="$("$apply" --render-web "$work/site")"
+wp="$(sed -n '/name: "web-p"/,/name: "web-q"/p' <<< "$w")"; wq="$(sed -n '/name: "web-q"/,$p' <<< "$w")"
+if [ "$(grep -c 'value_match: { exact: "api.example.com" }' <<< "$wp")" = 1 ] && ! grep -q 'api.example.com' <<< "$wq" \
+   && ! grep -q '10.0.0.9' <<< "$w"; then
+  echo "ok   web Envoy: a listener's plain-HTTP host is refused as its web server name, only there"
+else echo "FAIL web Envoy: plain-HTTP host not refused on its listener's web, or refused elsewhere"; fails=$((fails+1)); fi
+
+# The web unit runs as its own account, reads its config from its own directory, writes its log
+# to its own, and has the main Envoy's paths out of view; the main Envoy's account is in its
+# group (sysusers), not the other way round.
+wu=systemd/airlock-envoy-web.service
+ip="$(sed -n 's/^InaccessiblePaths=//p' "$wu" | tr ' ' '\n' | sort)"
+want="$(printf '%s\n' -/run/airlock-envoy-internal -/run/airlock-envoy -/run/airlock-envoy-cred -/run/airlock-envoy-mint -/etc/airlock-envoy -/etc/airlock-envoy-mint -/var/log/airlock-envoy -/var/lib/airlock-envoy | sort)"
+if grep -qx 'User=airlock-envoy-web' "$wu" && grep -qx 'Group=airlock-envoy-web' "$wu" \
+   && grep -qx 'LogsDirectory=airlock-envoy-web' "$wu" && grep -qx 'RuntimeDirectory=airlock-envoy-web' "$wu" \
+   && grep -qx 'RuntimeDirectoryMode=0750' "$wu" && [ "$ip" = "$want" ] \
+   && [ "$(grep -c '/etc/airlock-envoy-web/envoy.yaml' "$wu")" = 2 ] && ! grep -q 'envoy-web.yaml' "$wu" \
+   && grep -qx 'u airlock-envoy-web - .*' systemd/airlock-envoy.sysusers.conf \
+   && grep -qx 'm airlock-envoy airlock-envoy-web' systemd/airlock-envoy.sysusers.conf \
+   && ! grep -q '^m airlock-envoy-web ' systemd/airlock-envoy.sysusers.conf \
+   && ! grep -q 'airlock-envoy-web' systemd/airlock-envoy.service; then
+  echo "ok   web unit: own account, config and log directories, the main Envoy's paths out of view"
+else echo "FAIL web unit account, paths or InaccessiblePaths"; fails=$((fails+1)); fi
 
 # The web unit's built-in deny list, against a list kept here on purpose (checked against the
 # IANA special-purpose registries for IPv4 and IPv6): an edit to the unit has to edit this too.
@@ -1157,7 +1195,7 @@ if envoy="$(command -v envoy)"; then
     echo "ok   rendered config validates (envoy --mode validate)"
   else echo "FAIL rendered config does not validate"; fails=$((fails+1)); fi
   printf 'w @anthropic web example.org:8443\ninternal-name corp.example\nclient w t\n' > "$work/site"
-  "$apply" --render-web "$work/site" | sed 's#path: /var/log/airlock-envoy/web.jsonl#path: /dev/null#' > "$work/validate-web.yaml"
+  "$apply" --render-web "$work/site" | sed 's#path: /var/log/airlock-envoy-web/web.jsonl#path: /dev/null#' > "$work/validate-web.yaml"
   "$apply" --render "$work/site" | sed 's#path: /var/log/airlock-envoy/access.jsonl#path: /dev/null#' > "$work/validate.yaml"
   if "$envoy" --mode validate -c "$work/validate-web.yaml" >/dev/null 2>&1 && "$envoy" --mode validate -c "$work/validate.yaml" >/dev/null 2>&1; then
     echo "ok   rendered web configs validate (both Envoys)"

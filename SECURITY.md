@@ -58,8 +58,8 @@ example:
 - **The kill switch and the sandboxing:** anything that starts egress again while
   `/etc/airlock-envoy/stopped` exists; `airlock-envoy-cred lock` leaving a pass credential, or
   a pass-key App's tokens, usable; Envoy, the relay or the mint getting out of its systemd
-  sandbox (the relay's lack of network, the web Envoy's lack of access to the main Envoy's
-  sockets; [docs/design.md](docs/design.md#sandboxing)).
+  sandbox (the relay's lack of network, the web Envoy's lack of access, on its own account, to
+  the main Envoy's sockets, config, credentials and log; [docs/design.md](docs/design.md#sandboxing)).
 - **The root tools:** `airlock-envoy-apply`, `airlock-envoy-cred` or `airlock-envoy-mint`
   doing more than documented on crafted input (a site file, a client manifest, a credential
   file), or the install trusting something it should verify (the Envoy binary is checked

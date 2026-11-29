@@ -10,8 +10,11 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-User=airlock-envoy
-Group=airlock-envoy
+# Its own account, not the main Envoy's: whatever runs in this process (it is the one that
+# talks to the public internet) can't read Envoy's credentials, config or access log, nor open
+# them through the main Envoy's /proc/<pid>/fd, which only the same account may.
+User=airlock-envoy-web
+Group=airlock-envoy-web
 # The kernel filter below must be enforced, or web would reach every address: systemd accepts
 # IPAddressDeny and silently does nothing where cgroup BPF is missing (some containers, old
 # kernels). So the start fails unless a UDP datagram to a denied address (loopback, port 9)
@@ -22,13 +25,13 @@ Group=airlock-envoy
 # 127.x address (denied above; the drop-in allows only resolvers), or the start fails.
 ExecStartPre=/bin/bash -c 'if [ "$${AIRLOCK_ENVOY_WEB_FILTER_CHECK:-}" = skip ]; then echo "airlock-envoy-web: WARNING: kernel filter check skipped (AIRLOCK_ENVOY_WEB_FILTER_CHECK=skip)" >&2; exit 0; fi; p=$${AIRLOCK_ENVOY_WEB_PROBE:-127.0.0.2}; case "$$p" in *[!0-9.]*|*..*|*.) p= ;; 127.*) ;; *) p= ;; esac; [ "$${p//[0-9]/}" = ... ] || p=; if [ -z "$$p" ]; then echo "airlock-envoy-web: AIRLOCK_ENVOY_WEB_PROBE is not a 127.x.y.z address; not starting web" >&2; exit 1; fi; out=$$(timeout 3 bash -c "exec 3<>/dev/udp/$$p/9 && echo x >&3" 2>&1); case "$$out" in *"Operation not permitted"*) exit 0 ;; esac; echo "airlock-envoy-web: the kernel IP filter is not enforced on this host (UDP to $$p:9 gave: $${out:-sent}; if a drop-in allows $$p, airlock-envoy-apply picks another); not starting web" >&2; exit 1'
 # Rendered from /etc/airlock-envoy/site.conf by airlock-envoy-apply, which starts this unit only
-# while some listener lists web.
-ExecStart=/usr/local/bin/envoy -c /etc/airlock-envoy/envoy-web.yaml --disable-hot-restart --file-flush-interval-msec 1000 --log-level warn
+# while some listener lists web. root:airlock-envoy-web 0640, in a directory of its own.
+ExecStart=/usr/local/bin/envoy -c /etc/airlock-envoy-web/envoy.yaml --disable-hot-restart --file-flush-interval-msec 1000 --log-level warn
 # Ready only once all of Envoy's sockets (every listener's, and admin) exist, so a start or
 # restart returns when connections work and the relays (ordered after this unit) never meet a
 # missing socket. A config it cannot read, or one naming no sockets, fails the start, and so
 # does Envoy exiting (at once, not after the 10 s the wait allows).
-ExecStartPost=/bin/sh -c 'socks=$$(grep -o "/run/airlock-envoy-web/[a-z0-9-]*[.]sock" /etc/airlock-envoy/envoy-web.yaml) || exit 1; i=0; for s in $$socks; do until [ -S "$$s" ]; do kill -0 "$$MAINPID" 2>/dev/null || exit 1; i=$$((i+1)); [ $$i -lt 200 ] || exit 1; sleep 0.05; done; done'
+ExecStartPost=/bin/sh -c 'socks=$$(grep -o "/run/airlock-envoy-web/[a-z0-9-]*[.]sock" /etc/airlock-envoy-web/envoy.yaml) || exit 1; i=0; for s in $$socks; do until [ -S "$$s" ]; do kill -0 "$$MAINPID" 2>/dev/null || exit 1; i=$$((i+1)); [ $$i -lt 200 ] || exit 1; sleep 0.05; done; done'
 Restart=on-failure
 RestartSec=2
 # Back off to a minute between tries rather than stop trying: after a crash loop Envoy comes
@@ -38,16 +41,21 @@ RestartSec=2
 RestartSteps=10
 RestartMaxDelaySec=60
 
-# Its sockets are reached only by the main Envoy (same account); no box socket leads here. The
-# other way round stays shut: the main Envoy's sockets (its admin, every listener, internal
-# destinations included) are out of this unit's sight, so a compromised web Envoy can't use
-# them to get around its kernel filter.
+# Its sockets are reached only by the main Envoy, whose account alone joins this one's group
+# (sysusers): the directory is 0750 and each profile's socket 0660; the admin socket 0600. No
+# box socket leads here.
 RuntimeDirectory=airlock-envoy-web
-InaccessiblePaths=-/run/airlock-envoy-internal -/run/airlock-envoy
-RuntimeDirectoryMode=0700
-# The audit log: readable by root and this service only.
-LogsDirectory=airlock-envoy
+RuntimeDirectoryMode=0750
+# Its own log (web.jsonl): readable by root and this service only. Not the main Envoy's
+# directory, which holds the access log.
+LogsDirectory=airlock-envoy-web
 LogsDirectoryMode=0750
+# The other way round stays shut, a second layer over the file modes: the main Envoy's sockets
+# (its admin, every listener, internal destinations included), its config and credentials, its
+# log and state, and the token minting's, are not even in this unit's view. So a compromised
+# web Envoy can neither read them nor use a socket to get around its kernel filter.
+InaccessiblePaths=-/run/airlock-envoy-internal -/run/airlock-envoy -/run/airlock-envoy-cred -/run/airlock-envoy-mint
+InaccessiblePaths=-/etc/airlock-envoy -/etc/airlock-envoy-mint -/var/log/airlock-envoy -/var/lib/airlock-envoy
 UMask=0077
 
 # A crash makes Envoy dump the requests in flight to stderr, one header a line, the injected

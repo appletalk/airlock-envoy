@@ -63,7 +63,12 @@ export LC_ALL=C
 ETC=/etc/airlock-envoy
 ENVOY=/usr/local/bin/envoy
 LOG=/var/log/airlock-envoy/access.jsonl
-WEB_LOG=/var/log/airlock-envoy/web.jsonl
+WEB_LOG=/var/log/airlock-envoy-web/web.jsonl
+# The web Envoy's own config, in a directory only its account (and root) reads. Versions before
+# the web account kept it as $ETC/envoy-web.yaml (OLD_WEB_CONF): an apply removes that one.
+ETC_WEB=/etc/airlock-envoy-web
+WEB_CONF=$ETC_WEB/envoy.yaml
+OLD_WEB_CONF=$ETC/envoy-web.yaml
 WEB_DROPIN=/etc/systemd/system/airlock-envoy-web.service.d/site.conf
 SOCK_DIR=/run/airlock-envoy   # box sockets: <user>/<listener>.sock, one directory per user
 BUILTIN_INTERNAL_NAMES=(localhost local localdomain internal lan home.arpa)
@@ -499,11 +504,11 @@ sock_trust() {
   local -a parts
   uid_min="$(awk '$1 == "UID_MIN" { print $2 }' /etc/login.defs 2>/dev/null)"
   case "$uid_min" in ''|*[!0-9]*) uid_min=1000 ;; esac
-  for i in airlock-envoy airlock-envoy-mint; do o="$(id -u "$i" 2>/dev/null)" && nogo="$nogo$o "; done
+  for i in airlock-envoy airlock-envoy-mint airlock-envoy-web; do o="$(id -u "$i" 2>/dev/null)" && nogo="$nogo$o "; done
   egid=" $(id -G airlock-envoy 2>/dev/null) "   # all its groups: the unit gets its supplementary ones too
   case "$p/" in
     /proc/*|/sys/*) echo "under /proc or /sys: name the socket by its real path"; return 1 ;;
-    /run/airlock-envoy/*|/run/airlock-envoy-*|/var/run/airlock-envoy/*|/var/run/airlock-envoy-*|/var/log/airlock-envoy/*|/etc/airlock-envoy/*|/etc/airlock-envoy-*|/var/lib/airlock-envoy/*|/var/lib/airlock-envoy-*)
+    /run/airlock-envoy/*|/run/airlock-envoy-*|/var/run/airlock-envoy/*|/var/run/airlock-envoy-*|/var/log/airlock-envoy/*|/var/log/airlock-envoy-*|/etc/airlock-envoy/*|/etc/airlock-envoy-*|/var/lib/airlock-envoy/*|/var/lib/airlock-envoy-*)
       echo "in airlock-envoy's own directories"; return 1 ;;
     /run/systemd/*|/var/run/systemd/*|/run/dbus/*|/var/run/dbus/*)
       echo "a system service's socket (a box could write to it through Envoy)"; return 1 ;;
@@ -815,6 +820,14 @@ render_clients() {
 key() { if [[ "$1" == *:443 ]]; then printf '%s' "${1%:443}"; else printf '%s' "$1"; fi; }
 is_ip() { [[ "${1%:*}" =~ ^[0-9.]+$ ]]; }
 internal_names() { printf '%s\n' "${BUILTIN_INTERNAL_NAMES[@]}" "${INTERNAL_NAMES[@]}"; }
+# A listener's plain-HTTP host names (IP literals aside, which web never dials): its web side
+# refuses each as a TLS server name, exactly, as it does an internal name. Otherwise a CONNECT
+# to any public name carrying that host's server name would reach the host as raw TLS through
+# web, around the rules its http line puts on it (not its credential: web injects none).
+web_http_names() {  # web_http_names <listener>
+  local d h
+  for d in ${HDESTS[$1]:-}; do h=${HTTP_HOST[$d]}; is_ip "$h" || printf '%s\n' "$h"; done | sort -u
+}
 
 # A web listener's routes after its exact entries: internal names and IP literals are refused
 # here (the CONNECT authority), any other host name on 443 goes to the web Envoy, which checks
@@ -2102,7 +2115,7 @@ EOF
   while IFS= read -r l; do
     cat <<EOF
   - name: "web-$l"
-    address: { pipe: { path: $(web_sock "$l"), mode: 0600 } }
+    address: { pipe: { path: $(web_sock "$l"), mode: 0660 } }
     listener_filters:
     - name: envoy.filters.listener.tls_inspector
       typed_config: { "@type": type.googleapis.com/envoy.extensions.filters.listener.tls_inspector.v3.TlsInspector }
@@ -2154,6 +2167,11 @@ EOF
                         - single_predicate: { input: { name: sni, typed_config: { "@type": type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.ServerNameInput } }, value_match: { suffix: ".$n" } }
 EOF
     done < <(internal_names)
+    while IFS= read -r n; do
+      cat <<EOF
+                        - single_predicate: { input: { name: sni, typed_config: { "@type": type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.ServerNameInput } }, value_match: { exact: "$n" } }
+EOF
+    done < <(web_http_names "$l")
     cat <<'EOF'
                     on_match: { action: { name: deny, typed_config: { "@type": type.googleapis.com/google.protobuf.StringValue, value: deny-internal-name } } }
                   - predicate:
@@ -2280,9 +2298,9 @@ case "$mode" in
           done ) || web_ok=0
       fi
       if any_web; then
-        { [ -r "$ETC/envoy-web.yaml" ] && [ "$(render_web "$WEB_LOG" | sha256sum)" = "$(sha256sum < "$ETC/envoy-web.yaml")" ] \
+        { [ -r "$WEB_CONF" ] && [ "$(render_web "$WEB_LOG" | sha256sum)" = "$(sha256sum < "$WEB_CONF")" ] \
           && [ -r "$WEB_DROPIN" ] && [ "$(render_web_dropin | sha256sum)" = "$(sha256sum < "$WEB_DROPIN")" ]; } || web_ok=0
-      elif [ -e "$ETC/envoy-web.yaml" ]; then web_ok=0; fi
+      elif [ -e "$WEB_CONF" ]; then web_ok=0; fi
       if [ "$web_ok" = 1 ] && [ "$(render "$LOG" | sha256sum)" = "$(sha256sum < "$ETC/envoy.yaml")" ]; then
         echo "==> Applied: yes ($ETC/envoy.yaml is this site file's)"
       else
@@ -2385,9 +2403,25 @@ if any_web; then
   if [ "$mode" = apply ] && ! systemctl cat airlock-envoy-web.service >/dev/null 2>&1; then
     die "web: no airlock-envoy-web unit: run install/install-service.sh from this version first; nothing was changed"
   fi
+  # Its own account, and the main Envoy's account in its group (or no web tunnel connects):
+  # both come with install-service.sh (sysusers).
+  if [ "$mode" = apply ]; then
+    id airlock-envoy-web >/dev/null 2>&1 \
+      || die "web: no airlock-envoy-web account: run install/install-service.sh from this version first; nothing was changed"
+    [[ " $(id -nG airlock-envoy 2>/dev/null) " == *" airlock-envoy-web "* ]] \
+      || die "web: airlock-envoy is not in the airlock-envoy-web group: run install/install-service.sh from this version first; nothing was changed"
+  fi
   render_web /dev/null > "$work/validate-web.yaml"
-  if [ "$(id -u)" = 0 ]; then chgrp "$g" "$work/validate-web.yaml"; chmod 0640 "$work/validate-web.yaml"; fi
-  if ! out="$(cd / && "${run_as[@]}" "$ENVOY" --mode validate -c "$work/validate-web.yaml" 2>&1 9>&-)"; then
+  # Validated as the account that will run it, where it exists (a --check before install: as
+  # the main Envoy's account, like the main config).
+  run_as_web=("${run_as[@]}")
+  if [ "$(id -u)" = 0 ]; then
+    wg=$g; wu=""
+    if getent passwd airlock-envoy-web >/dev/null; then wg="$(id -g airlock-envoy-web)" wu="$(id -u airlock-envoy-web)"; fi
+    chgrp "$wg" "$work" "$work/validate-web.yaml"; chmod 0640 "$work/validate-web.yaml"
+    [ -z "$wu" ] || run_as_web=(setpriv --reuid="$wu" --regid="$wg" --clear-groups --no-new-privs)
+  fi
+  if ! out="$(cd / && "${run_as_web[@]}" "$ENVOY" --mode validate -c "$work/validate-web.yaml" 2>&1 9>&-)"; then
     printf '%s\n' "$out" | grep -E 'critical|error' >&2 || printf '%s\n' "$out" >&2
     die "Envoy rejected the rendered web config; nothing was changed"
   fi
@@ -2413,6 +2447,10 @@ fi
 grp="$(id -g airlock-envoy)"
 inst() {  # inst <src> <dest>: root:airlock-envoy 0640, swapped in atomically
   install -m 0640 -o root -g "$grp" "$1" "$2.new" && mv -f "$2.new" "$2"
+}
+inst_web() {  # inst_web <src>: the web Envoy's config, root:airlock-envoy-web 0640 in its own 0750 directory
+  install -d -m 0750 -o root -g airlock-envoy-web "$ETC_WEB"
+  install -m 0640 -o root -g airlock-envoy-web "$1" "$WEB_CONF.new" && mv -f "$WEB_CONF.new" "$WEB_CONF"
 }
 install -d -m 0750 -o root -g "$grp" "$ETC"
 render "$LOG" > "$work/envoy.yaml"
@@ -2473,11 +2511,11 @@ if any_web; then
   render_web "$WEB_LOG" > "$work/envoy-web.yaml"
   render_web_dropin > "$work/web-dropin.conf"
   web_changed=0 dropin_changed=0
-  { [ -f "$ETC/envoy-web.yaml" ] && same "$work/envoy-web.yaml" "$ETC/envoy-web.yaml"; } || web_changed=1
+  { [ -f "$WEB_CONF" ] && same "$work/envoy-web.yaml" "$WEB_CONF"; } || web_changed=1
   { [ -f "$WEB_DROPIN" ] && same "$work/web-dropin.conf" "$WEB_DROPIN"; } || dropin_changed=1
-  [ -f "$ETC/envoy-web.yaml" ] && cp -p "$ETC/envoy-web.yaml" "$work/envoy-web.yaml.prev"
+  [ -f "$WEB_CONF" ] && cp -p "$WEB_CONF" "$work/envoy-web.yaml.prev"
   [ -f "$WEB_DROPIN" ] && cp -p "$WEB_DROPIN" "$work/web-dropin.prev"
-  inst "$work/envoy-web.yaml" "$ETC/envoy-web.yaml"
+  inst_web "$work/envoy-web.yaml"
   if [ "$dropin_changed" = 1 ]; then put_dropin "$work/web-dropin.conf"; systemctl daemon-reload; fi
   systemctl enable --quiet airlock-envoy-web
   if [ "$held" = 0 ] && { [ "$web_changed" = 1 ] || [ "$dropin_changed" = 1 ] || [ "$restart" = 1 ] \
@@ -2486,7 +2524,7 @@ if any_web; then
     restart_web() { systemctl reset-failed airlock-envoy-web 2>/dev/null || true; systemctl restart airlock-envoy-web; }
     if ! restart_web; then
       if [ -f "$work/envoy-web.yaml.prev" ]; then
-        inst "$work/envoy-web.yaml.prev" "$ETC/envoy-web.yaml"
+        inst_web "$work/envoy-web.yaml.prev"
         if [ -f "$work/web-dropin.prev" ]; then put_dropin "$work/web-dropin.prev"; systemctl daemon-reload; fi
         if restart_web; then
           was=$lifted; undo_start; [ "$was" = 1 ] || reopen_early
@@ -2495,7 +2533,7 @@ if any_web; then
       fi
       if [ ! -f "$work/envoy-web.yaml.prev" ]; then   # the first web apply: leave nothing half set up
         systemctl disable --quiet --now airlock-envoy-web 2>/dev/null || true
-        rm -f "$ETC/envoy-web.yaml" "$WEB_DROPIN"; rmdir "${WEB_DROPIN%/*}" 2>/dev/null || true
+        rm -f "$WEB_CONF" "$WEB_DROPIN"; rmdir "${WEB_DROPIN%/*}" 2>/dev/null || true
         systemctl daemon-reload
       fi
       undo_start
@@ -2509,13 +2547,13 @@ fi
 rollback_web() {
   [ "${web_changed:-0}" = 1 ] || [ "${dropin_changed:-0}" = 1 ] || return 0
   if [ -f "$work/envoy-web.yaml.prev" ]; then
-    inst "$work/envoy-web.yaml.prev" "$ETC/envoy-web.yaml"
+    inst_web "$work/envoy-web.yaml.prev"
     if [ -f "$work/web-dropin.prev" ]; then put_dropin "$work/web-dropin.prev"; else rm -f "$WEB_DROPIN"; fi
     systemctl daemon-reload
     { systemctl reset-failed airlock-envoy-web 2>/dev/null || true; systemctl restart airlock-envoy-web; } || true
   else   # web came with this apply: it goes with it
     systemctl disable --quiet --now airlock-envoy-web 2>/dev/null || true
-    rm -f "$ETC/envoy-web.yaml" "$WEB_DROPIN"; rmdir "${WEB_DROPIN%/*}" 2>/dev/null || true
+    rm -f "$WEB_CONF" "$WEB_DROPIN"; rmdir "${WEB_DROPIN%/*}" 2>/dev/null || true
     systemctl daemon-reload
   fi
 }
@@ -2549,14 +2587,17 @@ elif [ "$changed" = 1 ] || [ "$restart" = 1 ] || ! systemctl is-active --quiet a
 fi
 # Web goes only now that the main Envoy runs a config without it: torn down earlier, a main
 # Envoy rolled back to its previous config would route web to a socket that is gone.
-if ! any_web && { [ -e "$ETC/envoy-web.yaml" ] || [ -e "$WEB_DROPIN" ] || systemctl is-enabled --quiet airlock-envoy-web 2>/dev/null; }; then
+if ! any_web && { [ -e "$WEB_CONF" ] || [ -e "$WEB_DROPIN" ] || systemctl is-enabled --quiet airlock-envoy-web 2>/dev/null; }; then
   echo "==> No listener lists web: stopping airlock-envoy-web"
   systemctl disable --quiet --now airlock-envoy-web 2>/dev/null || true
-  rm -f "$ETC/envoy-web.yaml" "$WEB_DROPIN"
+  rm -f "$WEB_CONF" "$WEB_DROPIN"
   rmdir "${WEB_DROPIN%/*}" 2>/dev/null || true
   systemctl daemon-reload
 fi
 inst "$work/allowed" "$ETC/allowed"
+# The web config's place before the web account ($ETC, readable by the main Envoy's account
+# only): the unit no longer reads it.
+rm -f "$OLD_WEB_CONF"
 # GitHub App tokens: mint.conf (what airlock-envoy-mint mints), the timer that keeps them fresh,
 # and a run now. Without App lines, the timer stops and mint.conf goes.
 if [ -s "$work/mint.conf" ]; then
