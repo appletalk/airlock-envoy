@@ -49,9 +49,16 @@ uid_min="$(awk '$1 == "UID_MIN" { print $2 }' /etc/login.defs 2>/dev/null)"
   || { echo "airlock-envoy-mint exists as a login account (uid $(id -u airlock-envoy-mint)); remove it or rename it" >&2; exit 1; }
 [ "$(id -u airlock-envoy-web)" -lt "${uid_min:-1000}" ] \
   || { echo "airlock-envoy-web exists as a login account (uid $(id -u airlock-envoy-web)); remove it or rename it" >&2; exit 1; }
-# The main Envoy reaches the web sockets through the web account's group (sysusers' m line).
-[[ " $(id -nG airlock-envoy) " == *" airlock-envoy-web "* ]] \
-  || { echo "airlock-envoy is not in the airlock-envoy-web group after systemd-sysusers; add it (usermod -aG airlock-envoy-web airlock-envoy) and rerun" >&2; exit 1; }
+# The main Envoy reaches the web sockets (0660) through the web account's group (sysusers' m
+# line), so that group must be the web account's own, a system group, with the main Envoy's
+# account its one member: a group of that name from elsewhere, with a person in it, would let
+# them connect to the web sockets.
+wg="$(getent group airlock-envoy-web)" || { echo "no airlock-envoy-web group after systemd-sysusers" >&2; exit 1; }
+IFS=: read -r _ _ wgid wmembers <<< "$wg"
+[ "$wgid" -lt "${uid_min:-1000}" ] && [ "$(id -g airlock-envoy-web)" = "$wgid" ] \
+  || { echo "the airlock-envoy-web group (gid $wgid) is not the web account's own system group; remove it and rerun" >&2; exit 1; }
+[ "$wmembers" = airlock-envoy ] \
+  || { echo "the airlock-envoy-web group's members are '${wmembers}', not airlock-envoy alone; fix it (gpasswd -M airlock-envoy airlock-envoy-web) and rerun" >&2; exit 1; }
 
 # Check the site file, if there is one, with this repo's airlock-envoy-apply before anything
 # else is installed: a file it rejects then leaves the running install as it was. A --site
@@ -122,13 +129,19 @@ shopt -u nullglob
 if [ ${#old_web[@]} -gt 0 ]; then
   systemctl stop airlock-envoy-web.service 2>/dev/null || true
   install -d -m 0750 -o airlock-envoy-web -g airlock-envoy-web /var/log/airlock-envoy-web
+  # Every file moves, or the install stops here: a file left behind is in no rotation (it would
+  # never age out), and one moved but not handed over would stop the web Envoy or logrotate.
+  moved=0
   for f in "${old_web[@]}"; do
-    [ -f "$f" ] && [ ! -L "$f" ] || continue
     t="/var/log/airlock-envoy-web/${f##*/}"
-    [ ! -e "$t" ] || { echo "$t exists already; $f stays where it is (move it by hand)" >&2; continue; }
-    mv "$f" "$t" && chown airlock-envoy-web:airlock-envoy-web "$t" && chmod 0600 "$t"
+    { [ -f "$f" ] && [ ! -L "$f" ]; } || { echo "$f is not a plain file; move or remove it by hand, then rerun" >&2; exit 1; }
+    [ ! -e "$t" ] || { echo "$t exists already; merge $f into it by hand (or remove one), then rerun" >&2; exit 1; }
+    mv "$f" "$t" || { echo "could not move $f to $t" >&2; exit 1; }
+    chown airlock-envoy-web:airlock-envoy-web "$t" || { echo "could not hand $t to airlock-envoy-web" >&2; exit 1; }
+    chmod 0600 "$t" || { echo "could not make $t 0600" >&2; exit 1; }
+    moved=$((moved + 1))
   done
-  echo "==> The web Envoy's log is now /var/log/airlock-envoy-web/web.jsonl (moved ${#old_web[@]} file(s))"
+  echo "==> The web Envoy's log is now /var/log/airlock-envoy-web/web.jsonl (moved $moved file(s))"
 fi
 
 # airlock-envoy-web is enabled and started by airlock-envoy-apply, only while a listener lists web.

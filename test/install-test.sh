@@ -434,8 +434,8 @@ x sh -c 'printf "%s\n" "secret: INSTALL-TEST-WEB-DENY" > /etc/airlock-envoy/cred
 afd="$(x find "/proc/$mpid/fd" -lname /var/log/airlock-envoy/access.jsonl -printf %f -quit)"
 # shellcheck disable=SC2329  # run in the ck conditions (eval)
 as() { local u=$1; shift; x setpriv --reuid="$(x id -u "$u")" --regid="$(x id -g "$u")" --init-groups -- "$@" >/dev/null 2>&1; }
-ck "web: the main Envoy's account can read its config, a credential, the access log (fd $afd) and its /proc: the denials below mean something" \
-   '[ -n "$afd" ] && as airlock-envoy cat /etc/airlock-envoy/envoy.yaml && as airlock-envoy cat /etc/airlock-envoy/credentials/t-webdeny.yaml && as airlock-envoy ls "/proc/$mpid/fd"'
+ck "web: the main Envoy's account can read its config, a credential, the access log (fd $afd), its /proc and its admin socket; the web account can run a command: the denials below mean something" \
+   '[ -n "$afd" ] && as airlock-envoy cat /etc/airlock-envoy/envoy.yaml && as airlock-envoy cat /etc/airlock-envoy/credentials/t-webdeny.yaml && as airlock-envoy ls "/proc/$mpid/fd" && as airlock-envoy curl -fs --max-time 3 --unix-socket /run/airlock-envoy-internal/admin.sock http://localhost/ready && as airlock-envoy-web true && as airlock-envoy-web cat /etc/airlock-envoy-web/envoy.yaml'
 ck "web: the web account can't read the main config, a credential, the access log, the main Envoy's fd table or its held-open access log" \
    '! as airlock-envoy-web cat /etc/airlock-envoy/envoy.yaml && ! as airlock-envoy-web cat /etc/airlock-envoy/credentials/t-webdeny.yaml && ! as airlock-envoy-web ls /etc/airlock-envoy/credentials && ! as airlock-envoy-web cat /var/log/airlock-envoy/access.jsonl && ! as airlock-envoy-web ls "/proc/$mpid/fd" && ! as airlock-envoy-web cat "/proc/$mpid/fd/$afd" && ! as airlock-envoy-web cat "/proc/$mpid/environ"'
 ck "web: ...nor reach a main Envoy socket (its admin)" \
@@ -480,6 +480,23 @@ ck "web: the kill switch stops the web Envoy too" '[ "$(x systemctl is-active ai
 x airlock-envoy-apply --start >/dev/null
 r="$(tunnel "$E2" example.org)"
 ck "web: --start brings it back: got '$r'" '[ "$(x systemctl is-active airlock-envoy-web)" = active ] && [ "$r" = 200 ]'
+# The first apply after an upgrade, when the main config won't start: the main Envoy rolls back
+# to its previous config, which still routes web, so web must come back as it was running (from
+# the old place's config, as the web account), not be torn down. The old layout is put back by
+# hand: the web config at its old place (old log path, profile sockets 0600), none at the new.
+x sh -c 'sed -e "s#path: /var/log/airlock-envoy-web/web.jsonl#path: /var/log/airlock-envoy/web.jsonl#" -e "/admin.sock/! s#mode: 0660 }#mode: 0600 }#" /etc/airlock-envoy-web/envoy.yaml > /etc/airlock-envoy/envoy-web.yaml && rm /etc/airlock-envoy-web/envoy.yaml'
+x sh -c 'real="$(readlink -f /usr/local/bin/envoy)"; printf "%s\n" "#!/bin/sh" \
+  "case \" \$* \" in *\" --mode validate \"*) ;; */etc/airlock-envoy/envoy.yaml*) grep -q nostart /etc/airlock-envoy/envoy.yaml && exit 1 ;; esac" \
+  "exec $real \"\$@\"" > /usr/local/bin/envoy.wrap && chmod 0755 /usr/local/bin/envoy.wrap && mv /usr/local/bin/envoy /usr/local/bin/envoy.real && mv /usr/local/bin/envoy.wrap /usr/local/bin/envoy'
+site "extra @anthropic example.com:443 web" "nostart @anthropic" "client extra client" "client nostart client" "internal-name example.net" "internal-net 192.0.3.0/24 2001:db9::/32"
+ck "web upgrade, main config won't start: apply fails" '! x airlock-envoy-apply >/dev/null 2>&1'
+r="$(tunnel "$E2" example.org)"
+ck "...and web is back as it ran before (its config at the new place, as the web account, sockets 0660): got '$r'" \
+   '[ "$(x systemctl is-active airlock-envoy-web)" = active ] && x grep -q "path: /var/log/airlock-envoy-web/web.jsonl" /etc/airlock-envoy-web/envoy.yaml && [ "$(x stat -c %a /run/airlock-envoy-web/extra.sock)" = 660 ] && [ "$r" = 200 ]'
+x mv -f /usr/local/bin/envoy.real /usr/local/bin/envoy
+site "extra @anthropic example.com:443 web" "client extra client" "internal-name example.net" "internal-net 192.0.3.0/24 2001:db9::/32"
+x airlock-envoy-apply >/dev/null
+ck "...and the next good apply removes the old place's config" '! x test -e /etc/airlock-envoy/envoy-web.yaml && x test -e /etc/airlock-envoy-web/envoy.yaml'
 # A web config Envoy validates but will not start with: the previous one comes back.
 x sh -c 'real="$(readlink -f /usr/local/bin/envoy)"; printf "%s\n" "#!/bin/sh" \
   "case \" \$* \" in *\" --mode validate \"*) ;; */etc/airlock-envoy-web/envoy.yaml*) grep -q nostartweb /etc/airlock-envoy-web/envoy.yaml && exit 1 ;; esac" \

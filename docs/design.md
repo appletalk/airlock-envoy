@@ -117,8 +117,10 @@ without a request).
    from the TLS server name **before any filter runs**: an internal name, no name, an IP literal
    or a name without a dot gets no chain that has an upstream, so nothing is dialled. So does one
    of the profile's own plain-HTTP hosts (its `http://` entries, exact name): through web it would
-   be reached as raw TLS, around the rules its `http` line puts on it. The CONNECT host and the
-   server name may differ; each side checks its own.
+   be reached as raw TLS, around the rules its `http` line puts on it. This goes by name only:
+   another name for the same server (an alias, a wildcard DNS name, a shared CDN front) still
+   passes, as it would for anyone on the internet; web adds no credential, so the host sees an
+   anonymous client. The CONNECT host and the server name may differ; each side checks its own.
 3. **Resolving and dialling.** Envoy resolves the server name itself, **IPv4 only** (A records),
    without resolv.conf search domains. It dials what DNS returns under the unit's kernel filter:
    - `IPAddressDeny` for every non-public range (built in) plus the site's `internal-net`;

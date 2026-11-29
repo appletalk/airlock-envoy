@@ -2412,16 +2412,12 @@ if any_web; then
       || die "web: airlock-envoy is not in the airlock-envoy-web group: run install/install-service.sh from this version first; nothing was changed"
   fi
   render_web /dev/null > "$work/validate-web.yaml"
-  # Validated as the account that will run it, where it exists (a --check before install: as
-  # the main Envoy's account, like the main config).
-  run_as_web=("${run_as[@]}")
-  if [ "$(id -u)" = 0 ]; then
-    wg=$g; wu=""
-    if getent passwd airlock-envoy-web >/dev/null; then wg="$(id -g airlock-envoy-web)" wu="$(id -u airlock-envoy-web)"; fi
-    chgrp "$wg" "$work" "$work/validate-web.yaml"; chmod 0640 "$work/validate-web.yaml"
-    [ -z "$wu" ] || run_as_web=(setpriv --reuid="$wu" --regid="$wg" --clear-groups --no-new-privs)
-  fi
-  if ! out="$(cd / && "${run_as_web[@]}" "$ENVOY" --mode validate -c "$work/validate-web.yaml" 2>&1 9>&-)"; then
+  # Validated as the main Envoy's account, like the main config, not as the web account: a
+  # validator running as that account, outside its unit, would be a process a compromised web
+  # Envoy could reach (/proc/<pid>/root) past its unit's InaccessiblePaths. The web config holds
+  # nothing secret.
+  if [ "$(id -u)" = 0 ]; then chgrp "$g" "$work/validate-web.yaml"; chmod 0640 "$work/validate-web.yaml"; fi
+  if ! out="$(cd / && "${run_as[@]}" "$ENVOY" --mode validate -c "$work/validate-web.yaml" 2>&1 9>&-)"; then
     printf '%s\n' "$out" | grep -E 'critical|error' >&2 || printf '%s\n' "$out" >&2
     die "Envoy rejected the rendered web config; nothing was changed"
   fi
@@ -2513,7 +2509,17 @@ if any_web; then
   web_changed=0 dropin_changed=0
   { [ -f "$WEB_CONF" ] && same "$work/envoy-web.yaml" "$WEB_CONF"; } || web_changed=1
   { [ -f "$WEB_DROPIN" ] && same "$work/web-dropin.conf" "$WEB_DROPIN"; } || dropin_changed=1
-  [ -f "$WEB_CONF" ] && cp -p "$WEB_CONF" "$work/envoy-web.yaml.prev"
+  if [ -f "$WEB_CONF" ]; then
+    cp -p "$WEB_CONF" "$work/envoy-web.yaml.prev"
+  elif [ -f "$OLD_WEB_CONF" ]; then
+    # The first apply after the upgrade: web runs from the old place's config, so that is what
+    # a rollback must bring back, not a torn-down web (the main Envoy's previous config still
+    # routes web). As the web account it needs its log in its own directory and the profile
+    # sockets open to the main Envoy's group; nothing else differs.
+    sed -e 's#path: /var/log/airlock-envoy/web\.jsonl$#path: /var/log/airlock-envoy-web/web.jsonl#' \
+        -e '/airlock-envoy-web\/admin\.sock/! s#\(path: /run/airlock-envoy-web/[a-z0-9-]*\.sock\), mode: 0600 }#\1, mode: 0660 }#' \
+        "$OLD_WEB_CONF" > "$work/envoy-web.yaml.prev"
+  fi
   [ -f "$WEB_DROPIN" ] && cp -p "$WEB_DROPIN" "$work/web-dropin.prev"
   inst_web "$work/envoy-web.yaml"
   if [ "$dropin_changed" = 1 ]; then put_dropin "$work/web-dropin.conf"; systemctl daemon-reload; fi
@@ -2559,6 +2565,15 @@ rollback_web() {
 }
 changed=1
 if [ -f "$ETC/envoy.yaml" ] && same "$work/envoy.yaml" "$ETC/envoy.yaml"; then changed=0; fi
+# The main Envoy reaches the web sockets through the web account's group, which it gets at its
+# start: one started before it joined (an upgrade) restarts, or no web tunnel would connect.
+if any_web && [ "$held" = 0 ] && [ "$restart" = 0 ] && systemctl is-active --quiet airlock-envoy; then
+  mp="$(systemctl show -p MainPID --value airlock-envoy 2>/dev/null)"; wgid="$(id -g airlock-envoy-web)"
+  if [ -n "$mp" ] && [ "$mp" != 0 ] && ! awk -v g="$wgid" '$1 == "Groups:" { for (i = 2; i <= NF; i++) if ($i == g) f = 1 } END { exit !f }' "/proc/$mp/status" 2>/dev/null; then
+    echo "==> airlock-envoy runs without the airlock-envoy-web group (started before it joined): restarting it"
+    restart=1
+  fi
+fi
 [ -f "$ETC/envoy.yaml" ] && cp -p "$ETC/envoy.yaml" "$work/envoy.yaml.prev"
 inst "$work/envoy.yaml" "$ETC/envoy.yaml"
 if [ "$held" = 1 ]; then
