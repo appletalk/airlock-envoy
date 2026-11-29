@@ -123,8 +123,13 @@ install -d -m 0750 -o root -g airlock-envoy-web /etc/airlock-envoy-web
 # access log. Its log and the rotated ones move to its own directory, owned by its account, so
 # nothing of the record is lost (rotation ages them out as before); the web Envoy is stopped
 # first, so it writes no line to the old place meanwhile, and starts again with the apply below.
+# Only what is there: nullglob drops the rotated files' pattern when none match, but the plain
+# name would stay in the list on a host that never had web.
+old_web=()
 shopt -s nullglob
-old_web=(/var/log/airlock-envoy/web.jsonl /var/log/airlock-envoy/web.jsonl-*)
+for f in /var/log/airlock-envoy/web.jsonl /var/log/airlock-envoy/web.jsonl-*; do
+  { [ -e "$f" ] || [ -L "$f" ]; } && old_web+=("$f")
+done
 shopt -u nullglob
 if [ ${#old_web[@]} -gt 0 ]; then
   # Checked before the web Envoy stops, so a file that can't move leaves it running as it was.
