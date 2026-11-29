@@ -451,5 +451,8 @@ case "$cmd" in
       done < <(awk -v a="$app" '$1 == "token" && $4 == a' "$conf")
     done < <(awk '$1 == "token" { print $4 }' "$conf" | sort -u)
     exit "$rc" ;;
-  *) sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//' >&2; exit 2 ;;
+  *) # Run by root's tools from a handed-over fd, $0 is only a name: then the short form.
+     if [ -f "$0" ]; then sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//' >&2
+     else echo "usage: airlock-envoy-mint run|check|state|mark|forget ... (its header has the detail)" >&2; fi
+     exit 2 ;;
 esac

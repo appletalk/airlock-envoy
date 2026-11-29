@@ -265,16 +265,17 @@ mark_missing() {  # mark_missing <mint.conf>: each line's token file, locked or 
     if [ "$(app_field "$a" key 2>/dev/null)" = pass ]; then mark "$t" locked "$a"; else mark "$t" unavailable "$a"; fi
   done < <(awk '$1 == "token" { print $2, $4 }' "$1")
 }
-mint_tool() { local m; m="$(dirname "$self")/airlock-envoy-mint"; [ -x "$m" ] || m=/usr/local/sbin/airlock-envoy-mint; printf '%s' "$m"; }
+mint_tool() { local m; m="$(dirname "$self")/airlock-envoy-mint"; [ -f "$m" ] || m=/usr/local/sbin/airlock-envoy-mint; printf '%s' "$m"; }
 # Each call below runs the minter as the mint account from the script root opens and hands over
-# (fd 4), not by its path: the checkout this runs from (install-service.sh's check) may be where
-# that account can't reach, or on a noexec mount. The tool reads nothing from its own path.
+# (fd 4), never by its path: the checkout this runs from (install-service.sh's check) may be where
+# that account can't reach or read. Its bash reads the open fd (cat <&4: no reopen) and runs that.
+# The tool reads nothing from its own path.
 # mark <token> locked|unavailable <app>: as the mint account (its directory, its files).
 # Root's lock files are closed first: a copy held by a process of that account would hold them.
 # A token's state (minted, locked, unavailable, missing), asked of the mint account: root never
 # reads its files (a FIFO there would hang root holding the lock). Bounded by a timeout.
-mint_state() { timeout 10 setpriv --reuid="$MINT_USER" --regid="$MINT_USER" --clear-groups --no-new-privs -- /bin/bash /dev/fd/4 state "$1" 4< "$(mint_tool)" 7<&- 9>&- 2>/dev/null | head -c 32 || echo unknown; }
-mark() { timeout -k 2 10 setpriv --reuid="$MINT_USER" --regid="$MINT_USER" --clear-groups --no-new-privs -- /bin/bash /dev/fd/4 mark "$@" 4< "$(mint_tool)" 7<&- 9>&-; }
+mint_state() { timeout 10 setpriv --reuid="$MINT_USER" --regid="$MINT_USER" --clear-groups --no-new-privs -- /bin/bash -c 'source <(cat <&4)' airlock-envoy-mint state "$1" 4< "$(mint_tool)" 7<&- 9>&- 2>/dev/null | head -c 32 || echo unknown; }
+mark() { timeout -k 2 10 setpriv --reuid="$MINT_USER" --regid="$MINT_USER" --clear-groups --no-new-privs -- /bin/bash -c 'source <(cat <&4)' airlock-envoy-mint mark "$@" 4< "$(mint_tool)" 7<&- 9>&-; }
 
 # The pass credentials the applied config uses: their files in $SEC are what it reads.
 pass_in_use() {
@@ -551,7 +552,7 @@ case "$cmd" in
       [ "$mlock" = 1 ] || die "a mint run holds its lock: try again (nothing was changed)"
       [ "$(appdef "$1")" = "$def" ] || die "app $1 changed meanwhile (add-app?): nothing was changed"
       ! apps_in_conf | grep -qxF -- "$1" || die "app $1 is in use: take its lines out of the site file and apply first (nothing was changed)"
-      rc=0; left=$(timeout 5 setpriv --reuid="$MINT_USER" --regid="$MINT_USER" --clear-groups --no-new-privs -- /bin/bash /dev/fd/4 forget "$1" 4< "$(mint_tool)" 6>&- 7<&- 9>&- 2>/dev/null | head -c 32) || rc=$?
+      rc=0; left=$(timeout 5 setpriv --reuid="$MINT_USER" --regid="$MINT_USER" --clear-groups --no-new-privs -- /bin/bash -c 'source <(cat <&4)' airlock-envoy-mint forget "$1" 4< "$(mint_tool)" 6>&- 7<&- 9>&- 2>/dev/null | head -c 32) || rc=$?
       case "$rc:$left" in
         0:0) ;;
         1:[1-9]*) die "app $1: $left token(s) minted with it not revoked yet (GitHub unreachable? journalctl -u airlock-envoy-mint): remove it again later, each try sweeps first (nothing was changed)" ;;
@@ -701,7 +702,7 @@ case "$cmd" in
     # Each App against its installation (needs the key: a locked one says so).
     if [ -s "$MINT_CONF" ]; then
       echo "==> airlock-envoy-mint check:"
-      timeout 120 setpriv --reuid="$MINT_USER" --regid="$MINT_USER" --clear-groups --no-new-privs -- /bin/bash /dev/fd/4 check 4< "$(mint_tool)" 2>&1 7<&- 9>&- | sed 's/^/    /' || true
+      timeout 120 setpriv --reuid="$MINT_USER" --regid="$MINT_USER" --clear-groups --no-new-privs -- /bin/bash -c 'source <(cat <&4)' airlock-envoy-mint check 4< "$(mint_tool)" 2>&1 7<&- 9>&- | sed 's/^/    /' || true
     fi ;;
   set)
     [ $# -ge 1 ] || die "usage: airlock-envoy-cred set <name> [--format bearer|token|raw|basic:<user>] [--file]"

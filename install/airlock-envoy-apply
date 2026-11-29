@@ -1133,14 +1133,15 @@ EOF
 mint_tool() {  # airlock-envoy-mint: next to this script in a checkout, else where install put it
   local f
   f="$(dirname "$(readlink -f "$0")")/airlock-envoy-mint"
-  [ -x "$f" ] || f=/usr/local/sbin/airlock-envoy-mint
+  [ -f "$f" ] || f=/usr/local/sbin/airlock-envoy-mint   # -f, not -x: it is read, not executed
   printf '%s' "$f"
 }
-# The minter runs as the mint account from the script root opened and hands over (fd 4), not by
-# its path: install-service.sh's check runs the checkout's tools, and a checkout may be where the
-# mint account can't reach (a home directory others can't enter), or on a noexec mount. The tool
-# reads nothing from its own path ($0 only names it in messages).
-MINT_AS=(setpriv --reuid=airlock-envoy-mint --regid=airlock-envoy-mint --clear-groups --no-new-privs -- /bin/bash /dev/fd/4)
+# The minter runs as the mint account from the script root opened and hands over (fd 4), never
+# by its path: install-service.sh's check runs the checkout's tools, and a checkout may be where
+# the mint account can't reach (a home directory others can't enter) or read (a 0700 file). The
+# mint account's bash reads the open fd itself (cat <&4: no reopen, so no permission check) and
+# runs that. The tool reads nothing from its own path ($0 only names it in messages).
+MINT_AS=(setpriv --reuid=airlock-envoy-mint --regid=airlock-envoy-mint --clear-groups --no-new-privs -- /bin/bash -c 'source <(cat <&4)' airlock-envoy-mint)
 cred_tool() {  # airlock-envoy-cred: next to this script in a checkout, else where install put it
   local f
   f="$(dirname "$(readlink -f "$0")")/airlock-envoy-cred"

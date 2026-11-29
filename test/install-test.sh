@@ -710,9 +710,9 @@ ck "mint: the token files the mint account's, group airlock-envoy 0640; no token
    '[ -z "$(x find /run/airlock-envoy-mint/tokens -name "*.yaml" ! -user airlock-envoy-mint)" ] && [ -z "$(x find /run/airlock-envoy-mint/tokens -name "*.yaml" ! -group airlock-envoy)" ] \
     && [ -z "$(x find /run/airlock-envoy-mint/tokens -name "*.yaml" ! -perm 0640)" ] && ! x grep -rq ghs_ /etc'
 # install-service.sh's pre-check runs the checkout's apply --check, and a checkout may sit where the
-# mint account can't reach (a home directory others can't enter): the App lines are still checked,
-# by this version's minter from a root-owned copy, and nothing of the copy is left behind.
-x sh -c 'install -d -m 0700 /root/co && cp -a /repo/install /root/co/'
+# mint account can't reach (a home directory others can't enter) or read (a 0700 file, umask 077):
+# the App lines are still checked, by this version's minter handed over open, and nothing is left.
+x sh -c 'install -d -m 0700 /root/co && cp -a /repo/install /root/co/ && chmod 0700 /root/co/install/airlock-envoy-mint'
 out="$(x /root/co/install/airlock-envoy-apply --check 2>&1)" && rc=0 || rc=$?
 ck "mint: --check from a checkout the mint account can't enter still runs the App check (rc $rc)" \
    '[ "$rc" = 0 ] && [[ "$out" == *"app t-app: installation 678"* ]] && [[ "$out" == *"app t-papp: key locked"* ]] && [[ "$out" != *"Permission denied"* ]] && [ -z "$(x find /run/airlock-envoy-mint -maxdepth 1 -name ".check*")" ]'
