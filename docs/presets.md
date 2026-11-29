@@ -115,7 +115,8 @@ The line's `endpoints` name them, each an exact path.
 
 ### `any`
 
-Every method but TRACE (which echoes headers). Use it only for upstreams you trust not to
+GET, HEAD, POST, PUT, PATCH, DELETE and OPTIONS: every other method is refused, TRACE (which
+echoes headers) among them. Use it only for upstreams you trust not to
 reflect request headers: one that does hands the injected credential back to the box.
 
 ## The GitHub GraphQL check

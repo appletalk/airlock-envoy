@@ -91,10 +91,14 @@ sudo install/install-service.sh               # system account, units, airlock-e
 
 `install-service.sh`:
 
-- creates the `airlock-envoy` and `airlock-envoy-mint` system accounts (sysusers); it refuses if
-  a login account of either name already exists;
+- creates the `airlock-envoy`, `airlock-envoy-mint` and `airlock-envoy-web` system accounts
+  (sysusers; `airlock-envoy` is the one member of the `airlock-envoy-web` group); it refuses if a
+  login account of any of those names exists, or if that group isn't the web account's own with
+  that one member;
 - installs the units, `airlock-envoy-apply`, `airlock-envoy-cred` and `airlock-envoy-mint` in
-  `/usr/local/sbin`, the GraphQL and push checks, and the mint's tmpfiles.d entry;
+  `/usr/local/sbin`, the GraphQL, push and MCP tool checks, the log rotation config, and the
+  mint's tmpfiles.d entry; creates `/etc/airlock-envoy-web`, and moves a web log from before the
+  web account to `/var/log/airlock-envoy-web/`;
 - enables the log rotation timer;
 - runs `airlock-envoy-apply`, which renders `/etc/airlock-envoy/envoy.yaml` from
   `/etc/airlock-envoy/site.conf` and starts Envoy and one box socket per listener.
@@ -135,7 +139,8 @@ goes through that socket.
 
 ### Updating Envoy
 
-Run `install-envoy.sh` with the newer version, then `sudo systemctl restart airlock-envoy`.
+Run `install-envoy.sh` with the newer version, then `sudo systemctl restart airlock-envoy`, and
+`airlock-envoy-web` too while a listener lists `web` (or rerun `make install`, which restarts both).
 It removes every other version from `/usr/local/libexec/airlock-envoy/` (an old Envoy left on
 disk may be a vulnerable one). To roll back, run `install-envoy.sh` with the old version: it is
 downloaded and verified again. Restarts drop open connections, never the box sockets.
@@ -199,9 +204,10 @@ Rules that matter most (full list in [docs/site-file.md](docs/site-file.md)):
 |---|---|---|
 | `sudo airlock-envoy-apply` | root | Check, render, validate and apply `/etc/airlock-envoy/site.conf` |
 | `sudo airlock-envoy-apply [--yes] FILE` | root | Show FILE's change, ask (`--yes` skips), install it as the site file, apply |
-| `airlock-envoy-apply --check [FILE]` | root (any user: without the credential and ca checks) | Check everything and show the change, without applying |
+| `airlock-envoy-apply --check [FILE]` | root (any user, for a site file with no `credential` or `ca`: Envoy's validate needs those files) | Check everything and show the change, without applying |
 | `airlock-envoy-apply --list [FILE]` | any user who can read FILE | Print each listener's destinations |
 | `airlock-envoy-apply --render [FILE]` | any user who can read FILE | Print the Envoy config |
+| `airlock-envoy-apply --render-web [FILE]` | any user who can read FILE | Print the web Envoy's config |
 | `airlock-envoy-apply --clients NAME [FILE]` | any user who can read FILE | Print listener NAME's client manifest |
 | `airlock-envoy-apply --render-mint [FILE]` | any user who can read FILE | Print the GitHub App tokens apply would mint (`mint.conf`) |
 
@@ -214,7 +220,7 @@ removed: [docs/site-file.md](docs/site-file.md#what-an-apply-does).
 **Keep the site file in version control.** Two ways to land it:
 
 - **A config repo that deploys `/etc`** (rsync, Ansible, a deploy script): keep it at
-  `etc/airlock-envoy/site.conf`. Run `airlock-envoy-apply --check <repo file>` before
+  `etc/airlock-envoy/site.conf`. Run `sudo airlock-envoy-apply --check <repo file>` before
   deploying, so a bad file never lands, and `airlock-envoy-apply` after it changes.
 - **A file kept elsewhere** (a dotfiles repo): `sudo airlock-envoy-apply ~/dotfiles/site.conf`.
   It shows the change and asks before installing it, since anything running as you can edit
@@ -361,8 +367,9 @@ It is site-wide and must come above any listener that uses it. A listener lists 
   http api.github.com@me   rules github-issues credential alice-pat repos alice/tools
   agent  @anthropic http://api.github.com@org http://api.github.com@me
   ```
-- **No tunnelling around it.** A host defined by an `http` line gets no CONNECT route in the
-  listener, `web` included. Other names on the same front end (`www.`, aliases) are still
+- **No tunnelling around it.** A host the listener lists as `http://` gets no CONNECT route in
+  it, `web` included (the web Envoy refuses it as a server name too); a host defined only for
+  other listeners is an ordinary `web` host here, without the credential. Other names on the same front end (`www.`, aliases) are still
   ordinary `web` hosts; without the credential, that matters only for a preset without one on
   a public name.
 
@@ -476,7 +483,7 @@ headers Envoy strips from box requests, and the limits are in [docs/presets.md](
 | `github-issues` | Reads; issue create, edit, close, reopen; comments, labels, assignees, reactions. GitHub numbers PRs as issues, so these also reach a PR's title, body, state, comments, labels and assignees | PR create, base, reviewers and code; merge, approve, auto-merge, settings, hooks, keys, deletes, Projects (unless `projects`) |
 | `github-api` | The same, plus PR create, edit (including base branch), close, reopen, draft state, reviewers | Merge, approve, auto-merge, settings, hooks, keys, deletes, Projects (unless `projects`) |
 | `mcp` | MCP servers (Streamable HTTP) at the line's `endpoints`: POST (JSON, up to 1 MiB), the GET event stream, DELETE; with `tools` or `deny-tools`, only the tools allowed | Every other path and method, query strings, OAuth discovery, the old HTTP+SSE transport |
-| `any` | Every method but TRACE | TRACE |
+| `any` | GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS | Every other method (TRACE among them) |
 
 With `git`, protect branches on the server (rulesets or branch protection), add `protect`, or
 use `git-read`.
@@ -513,7 +520,7 @@ GitHub presets check every `POST /graphql` write against an allowlist.
 airlock-envoy-apply --status
 ```
 
-Shows Envoy, the kill switch, and each box socket with its state, its user and who may connect.
+Shows Envoy, the web Envoy, the kill switch, and each box socket with its state, its user and who may connect.
 Any user may run it, and sees the files of their own directory only. As root it also says
 whether the running config and socket drop-ins are the site file's; they are not after a failed
 apply ("Applied: NO").
@@ -527,7 +534,8 @@ sudo airlock-envoy-apply --start      # lift it, apply, start everything
 
 `--stop` stops Envoy and every box socket and writes `/etc/airlock-envoy/stopped`. While that
 file exists, the units do not start: not at boot, not on a box connection, not by `systemctl
-start`. An apply or `install-service.sh` still updates the config but starts nothing.
+start`. An apply or `install-service.sh` still updates the config but starts nothing (only the
+mint timer, while a line uses a GitHub App).
 
 `--start` makes new socket files, so boxes need a relaunch afterwards.
 
@@ -544,7 +552,7 @@ or failed Envoy or box socket as something to recover (a crash looks the same).
   socket a running box holds. While Envoy is down, box connections are closed; once it is back,
   the same socket works again, with no relaunch.
 - Envoy restarts after failures with no start limit, backing off from 2 s to a minute between
-  tries, so after a crash loop it comes back by itself once the cause is gone. An apply also
+  tries (systemd 254 and later; older ones retry every 2 s), so after a crash loop it comes back by itself once the cause is gone. An apply also
   restarts it at once.
 
 How the two socket layers make this work: [docs/design.md](docs/design.md#two-layers-of-sockets).
@@ -553,13 +561,13 @@ How the two socket layers make this work: [docs/design.md](docs/design.md#two-la
 
 | Log | What |
 |---|---|
-| `/var/log/airlock-envoy/access.jsonl` | The audit log: every allowed and refused request and tunnel, with the listener and user |
+| `/var/log/airlock-envoy/access.jsonl` | The audit log: every allowed and refused request and tunnel, with the listener and user (connections refused over the per-listener cap show only in Envoy's stats) |
 | `/var/log/airlock-envoy-web/web.jsonl` | The web Envoy: profile, server name, chain, upstream address |
 
 Both are JSON lines, readable by root and the account that writes each only. logrotate rotates each at
 100 MiB or once a day (checked every 15 minutes, so a flood can still outgrow that between
 checks) and removes rotated files by age only, at a rotation once they are older than 180 days;
-nothing ships them anywhere yet.
+nothing ships them anywhere (with `log-journal on`, the journal gets a copy of each line).
 Field-by-field detail: [docs/audit-log.md](docs/audit-log.md).
 
 A refusal tells the box why: the 403's body names the listener and what would change it (a
@@ -645,8 +653,9 @@ path its rules don't allow), so boxed Claude can report the cause instead of gue
 | Time to send request headers | 10 s |
 | Idle connection with no request open | closed after about a minute |
 | Idle CONNECT tunnel | cut after 1 h without bytes |
-| Plain-HTTP stream | 5 minutes, except git and Kubernetes reads (see [docs/presets.md](docs/presets.md#limits)) |
+| Plain-HTTP stream | 5 minutes, except git, Kubernetes reads and MCP (see [docs/presets.md](docs/presets.md#limits)) |
 | GitHub GraphQL, per listener | 10 requests/s (bursts of 20), 64 KiB bodies, 8192 tokens, 50 mutation fields |
+| MCP POSTs with `tools` or `deny-tools`, per listener | 10 requests/s (bursts of 20), 1 MiB bodies |
 
 ### Tests
 
@@ -657,7 +666,8 @@ people and hosts, domains, addresses, anything from one site's config; use stand
 `example.org`, `10.0.0.10`). `scripts/private-names-check` checks against your own list of
 patterns, kept outside the repo (one regex per line in `~/.config/claude-airlock/private-names`,
 or the file `AIRLOCK_PRIVATE_NAMES` or `git config airlock.privateNames` names). The hooks in
-`hooks/` run it on each commit (`git config core.hooksPath hooks`); before publishing, run it
+`hooks/` run it on each commit (`git config core.hooksPath hooks`; without a pattern file they
+warn and check nothing); before publishing, run it
 over what you're about to push: `scripts/private-names-check --range origin/main..main`.
 
 ## Licence

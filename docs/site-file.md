@@ -133,7 +133,8 @@ token, and the timer stops once none is left ([github-app.md](github-app.md)).
 If Envoy does not start with the new config, the previous one goes back.
 
 - `--check` does all the checking and shows the change without applying.
-- `--list`, `--render` and `--clients` work as any user.
+- `--list`, `--render`, `--render-web`, `--render-mint` and `--clients` work as any user; so does
+  `--check` for a site file with no `credential` or `ca` (Envoy's validate needs those files).
 - `--status` is described in the README.
 - **A file from elsewhere**: any site file named on the command line other than the literal
   `/etc/airlock-envoy/site.conf` counts as from elsewhere, symlinks into `/etc` included. When it

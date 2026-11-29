@@ -85,3 +85,6 @@ done
 if systemctl is-active --quiet airlock-envoy 2>/dev/null; then
   echo "    running service: systemctl restart airlock-envoy (open tunnels drop; box sockets stay)"
 fi
+if systemctl is-active --quiet airlock-envoy-web 2>/dev/null; then
+  echo "    running web Envoy: systemctl restart airlock-envoy-web (open web tunnels drop)"
+fi

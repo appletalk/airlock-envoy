@@ -8,6 +8,8 @@
 #   airlock-envoy-apply --check [SITE]   parse, render and validate; show what would change
 #   airlock-envoy-apply --list [SITE]    print each listener's destinations (any user)
 #   airlock-envoy-apply --render [SITE]  print the Envoy config (any user)
+#   airlock-envoy-apply --render-web [SITE]
+#                                        print the web Envoy's config (any user)
 #   airlock-envoy-apply --clients NAME [SITE]
 #                                        print listener NAME's client manifest (any user)
 #   airlock-envoy-apply --render-mint [SITE]
