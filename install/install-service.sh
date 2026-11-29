@@ -127,6 +127,12 @@ shopt -s nullglob
 old_web=(/var/log/airlock-envoy/web.jsonl /var/log/airlock-envoy/web.jsonl-*)
 shopt -u nullglob
 if [ ${#old_web[@]} -gt 0 ]; then
+  # Checked before the web Envoy stops, so a file that can't move leaves it running as it was.
+  for f in "${old_web[@]}"; do
+    t="/var/log/airlock-envoy-web/${f##*/}"
+    { [ -f "$f" ] && [ ! -L "$f" ]; } || { echo "$f is not a plain file; move or remove it by hand, then rerun (nothing was changed)" >&2; exit 1; }
+    [ ! -e "$t" ] || { echo "$t exists already; merge $f into it by hand (or remove one), then rerun (nothing was changed)" >&2; exit 1; }
+  done
   systemctl stop airlock-envoy-web.service 2>/dev/null || true
   install -d -m 0750 -o airlock-envoy-web -g airlock-envoy-web /var/log/airlock-envoy-web
   # Every file moves, or the install stops here: a file left behind is in no rotation (it would
@@ -136,9 +142,9 @@ if [ ${#old_web[@]} -gt 0 ]; then
     t="/var/log/airlock-envoy-web/${f##*/}"
     { [ -f "$f" ] && [ ! -L "$f" ]; } || { echo "$f is not a plain file; move or remove it by hand, then rerun" >&2; exit 1; }
     [ ! -e "$t" ] || { echo "$t exists already; merge $f into it by hand (or remove one), then rerun" >&2; exit 1; }
-    mv "$f" "$t" || { echo "could not move $f to $t" >&2; exit 1; }
-    chown airlock-envoy-web:airlock-envoy-web "$t" || { echo "could not hand $t to airlock-envoy-web" >&2; exit 1; }
-    chmod 0600 "$t" || { echo "could not make $t 0600" >&2; exit 1; }
+    mv "$f" "$t" || { echo "could not move $f to $t (the web Envoy is stopped)" >&2; exit 1; }
+    chown airlock-envoy-web:airlock-envoy-web "$t" || { echo "could not hand $t to airlock-envoy-web (the web Envoy is stopped)" >&2; exit 1; }
+    chmod 0600 "$t" || { echo "could not make $t 0600 (the web Envoy is stopped)" >&2; exit 1; }
     moved=$((moved + 1))
   done
   echo "==> The web Envoy's log is now /var/log/airlock-envoy-web/web.jsonl (moved $moved file(s))"

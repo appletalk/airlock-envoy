@@ -2519,6 +2519,13 @@ if any_web; then
     sed -e 's#path: /var/log/airlock-envoy/web\.jsonl$#path: /var/log/airlock-envoy-web/web.jsonl#' \
         -e '/airlock-envoy-web\/admin\.sock/! s#\(path: /run/airlock-envoy-web/[a-z0-9-]*\.sock\), mode: 0600 }#\1, mode: 0660 }#' \
         "$OLD_WEB_CONF" > "$work/envoy-web.yaml.prev"
+    # A file the rewrite didn't fully catch (hand-edited, an unknown older version) would not
+    # start as the web account: no rollback copy then, said here, rather than one that fails.
+    if grep -q '/var/log/airlock-envoy/' "$work/envoy-web.yaml.prev" \
+       || grep -v 'airlock-envoy-web/admin\.sock' "$work/envoy-web.yaml.prev" | grep -q 'path: /run/airlock-envoy-web/.*mode: 0600'; then
+      echo "    note: $OLD_WEB_CONF is not in the layout this version knows; if this apply fails, web stays down until a good apply"
+      rm -f "$work/envoy-web.yaml.prev"
+    fi
   fi
   [ -f "$WEB_DROPIN" ] && cp -p "$WEB_DROPIN" "$work/web-dropin.prev"
   inst_web "$work/envoy-web.yaml"
