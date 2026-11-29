@@ -369,9 +369,9 @@ It is site-wide and must come above any listener that uses it. A listener lists 
   ```
 - **No tunnelling around it.** A host the listener lists as `http://` gets no CONNECT route in
   it, `web` included (the web Envoy refuses it as a server name too); a host defined only for
-  other listeners is an ordinary `web` host here, without the credential. Other names on the same front end (`www.`, aliases) are still
-  ordinary `web` hosts; without the credential, that matters only for a preset without one on
-  a public name.
+  other listeners is an ordinary `web` host here, without the credential. Other names on the
+  same front end (`www.`, aliases) are still ordinary `web` hosts; without the credential, that
+  matters only for a preset without one on a public name.
 
 ### Credentials and CAs
 
@@ -520,10 +520,10 @@ GitHub presets check every `POST /graphql` write against an allowlist.
 airlock-envoy-apply --status
 ```
 
-Shows Envoy, the web Envoy, the kill switch, and each box socket with its state, its user and who may connect.
-Any user may run it, and sees the files of their own directory only. As root it also says
-whether the running config and socket drop-ins are the site file's; they are not after a failed
-apply ("Applied: NO").
+Shows Envoy, the web Envoy, the kill switch, and each box socket with its state, its user and
+who may connect. Any user may run it, and sees the files of their own directory only. As root it
+also says whether the running config and socket drop-ins are the site file's; they are not after
+a failed apply ("Applied: NO").
 
 ### The kill switch
 
@@ -535,7 +535,7 @@ sudo airlock-envoy-apply --start      # lift it, apply, start everything
 `--stop` stops Envoy and every box socket and writes `/etc/airlock-envoy/stopped`. While that
 file exists, the units do not start: not at boot, not on a box connection, not by `systemctl
 start`. An apply or `install-service.sh` still updates the config but starts nothing (only the
-mint timer, while a line uses a GitHub App).
+mint timer, while a GitHub App's tokens need minting or revoking).
 
 `--start` makes new socket files, so boxes need a relaunch afterwards.
 
@@ -552,8 +552,8 @@ or failed Envoy or box socket as something to recover (a crash looks the same).
   socket a running box holds. While Envoy is down, box connections are closed; once it is back,
   the same socket works again, with no relaunch.
 - Envoy restarts after failures with no start limit, backing off from 2 s to a minute between
-  tries (systemd 254 and later; older ones retry every 2 s), so after a crash loop it comes back by itself once the cause is gone. An apply also
-  restarts it at once.
+  tries (systemd 254 and later; older ones retry every 2 s), so after a crash loop it comes back
+  by itself once the cause is gone. An apply also restarts it at once.
 
 How the two socket layers make this work: [docs/design.md](docs/design.md#two-layers-of-sockets).
 
@@ -655,7 +655,8 @@ path its rules don't allow), so boxed Claude can report the cause instead of gue
 | Idle CONNECT tunnel | cut after 1 h without bytes |
 | Plain-HTTP stream | 5 minutes, except git, Kubernetes reads and MCP (see [docs/presets.md](docs/presets.md#limits)) |
 | GitHub GraphQL, per listener | 10 requests/s (bursts of 20), 64 KiB bodies, 8192 tokens, 50 mutation fields |
-| MCP POSTs with `tools` or `deny-tools`, per listener | 10 requests/s (bursts of 20), 1 MiB bodies |
+| MCP POST bodies | 1 MiB |
+| MCP POSTs with `tools` or `deny-tools`, per listener | 10 requests/s (bursts of 20) |
 
 ### Tests
 

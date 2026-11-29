@@ -36,7 +36,7 @@
 <text x="610.0" y="169.5" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#475569" text-anchor="middle">exact host, TLS name checked, never decrypted</text>
 <path d="M384,264 C396.0,264 396.0,153 408,153" fill="none" stroke="#2563eb" stroke-width="2.2" stroke-linecap="round" marker-end="url(#a-blue)"/>
 <rect x="410" y="210" width="400" height="74" rx="14" fill="#d1fae5" stroke="#059669" stroke-width="2"/>
-<text x="610.0" y="243.5" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" font-weight="700" fill="#064e3b" text-anchor="middle">Plain HTTP + credential</text>
+<text x="610.0" y="243.5" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" font-weight="700" fill="#064e3b" text-anchor="middle">Plain HTTP (+ credential)</text>
 <text x="610.0" y="263.5" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#475569" text-anchor="middle">method and path rules; Envoy opens the TLS or a socket</text>
 <path d="M384,264 C396.0,264 396.0,247 408,247" fill="none" stroke="#059669" stroke-width="2.2" stroke-linecap="round" marker-end="url(#a-green)"/>
 <rect x="410" y="304" width="400" height="74" rx="14" fill="#fef3c7" stroke="#d97706" stroke-width="2"/>

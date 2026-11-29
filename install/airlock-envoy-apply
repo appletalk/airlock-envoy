@@ -17,8 +17,9 @@
 #   airlock-envoy-apply --stop           as root: cut all box egress and keep it cut, across
 #                                        applies and reboots (the kill switch)
 #   airlock-envoy-apply --start          as root: lift it, apply, and start everything
-#   airlock-envoy-apply --status         Envoy, the kill switch and each box socket and its user
-#                                        (any user; as root also whether the site file is applied)
+#   airlock-envoy-apply --status         Envoy, the web Envoy, the kill switch and each box socket
+#                                        and its user (any user; as root also whether the site
+#                                        file is applied)
 #
 # The site file names listeners and what each may reach. A listener is a box socket for one
 # user, /run/airlock-envoy/<user>/<name>.sock, and a box gets one, so a listener is a whole
