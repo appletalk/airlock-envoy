@@ -1136,6 +1136,11 @@ mint_tool() {  # airlock-envoy-mint: next to this script in a checkout, else whe
   [ -x "$f" ] || f=/usr/local/sbin/airlock-envoy-mint
   printf '%s' "$f"
 }
+# The minter runs as the mint account from the script root opened and hands over (fd 4), not by
+# its path: install-service.sh's check runs the checkout's tools, and a checkout may be where the
+# mint account can't reach (a home directory others can't enter), or on a noexec mount. The tool
+# reads nothing from its own path ($0 only names it in messages).
+MINT_AS=(setpriv --reuid=airlock-envoy-mint --regid=airlock-envoy-mint --clear-groups --no-new-privs -- /bin/bash /dev/fd/4)
 cred_tool() {  # airlock-envoy-cred: next to this script in a checkout, else where install put it
   local f
   f="$(dirname "$(readlink -f "$0")")/airlock-envoy-cred"
@@ -2374,13 +2379,8 @@ if [ "$(id -u)" = 0 ]; then
     # As the mint account (it writes its own files; root never does), the candidate mint.conf
     # handed over in root's directory, readable to it.
     cc="$(mktemp /run/airlock-envoy-mint/.check.XXXXXX)"; install -m 0640 -o root -g airlock-envoy-mint "$work/mint.conf" "$cc"
-    # ...and this version's minter, as a copy root owns in that same directory: the checkout it
-    # comes from may be where the mint account can't reach (a home directory others can't
-    # enter), and the installed one may be the previous version (install-service.sh's check
-    # runs before it installs). The tool reads nothing from its own directory.
-    mt="$(mktemp /run/airlock-envoy-mint/.check-tool.XXXXXX)"; install -m 0755 -o root -g root "$(mint_tool)" "$mt"
-    mrc=0; timeout -k 5 300 setpriv --reuid=airlock-envoy-mint --regid=airlock-envoy-mint --clear-groups --no-new-privs -- "$mt" check --conf "$cc" 9>&- | sed 's/^/    /' || mrc=${PIPESTATUS[0]}
-    rm -f "${cc:?}" "${mt:?}"
+    mrc=0; timeout -k 5 300 "${MINT_AS[@]}" check --conf "$cc" 4< "$(mint_tool)" 9>&- | sed 's/^/    /' || mrc=${PIPESTATUS[0]}
+    rm -f "${cc:?}"
     case "$mrc" in
       0) ;;
       1) die "a line doesn't fit its GitHub App (above): nothing was changed" ;;

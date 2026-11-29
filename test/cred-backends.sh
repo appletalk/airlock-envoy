@@ -55,7 +55,7 @@ EOF
 # setpriv (root running the mint tool as its account): here, just the command.
 cat > "$work/bin/setpriv" <<EOF
 #!/bin/sh
-echo "\$* fds:\$(ls /proc/\$\$/fd | tr '\n' ' ')" >> "$work/setpriv.log"
+echo "\$* fds:\$(ls /proc/\$\$/fd | tr '\n' ' ') fd4:\$(readlink /proc/\$\$/fd/4 2>/dev/null)" >> "$work/setpriv.log"
 while [ "\$1" != -- ]; do shift; done; shift
 FAKE_UID=1001 exec "\$@"   # the mint account (the minter refuses root)
 EOF
@@ -603,7 +603,7 @@ root remove a3 >/dev/null && [ ! -e "$R/mint/keys/a3.pem" ] && [ ! -e "$E/mint/a
 : > "$work/setpriv.log"
 out="$(root remove a1 2>&1)"
 [ ! -e "$E/mint/apps/a1" ] && [ ! -e "$E/mint/apps/a1.pem" ] && [ ! -e "$R/mint/installations/a1" ] && [[ "$out" == *"app a1 removed"* ]] \
-  && grep -q -- "--reuid=airlock-envoy-mint .*airlock-envoy-mint forget a1" "$work/setpriv.log" \
+  && grep -q -- "--reuid=airlock-envoy-mint .* -- /bin/bash /dev/fd/4 forget a1 .* fd4:.*/airlock-envoy-mint$" "$work/setpriv.log" \
   && ! grep "forget a1" "$work/setpriv.log" | grep -q 'fds:.* \(5\|6\|7\|9\) ' \
   && ok "remove: an App removed (key, definition, cached installation), asked of the mint account" || fail "remove a1: $out"
 root add-app a1 --app-id 1 --installation-id 2 --key file < "$work/app.pem" >/dev/null && ! printf 'X\n' | root set a1 >/dev/null 2>&1 \
@@ -628,7 +628,7 @@ out="$(cred unlock 2>&1)"; [[ "$out" == *"not an unencrypted RSA private key"* ]
 cp "$work/app.pem" "$work/store/work/app-key"
 # lock marks an App's tokens as the mint account (setpriv), never writing there itself.
 : > "$work/setpriv.log"; root lock >/dev/null
-grep -q -- "--reuid=airlock-envoy-mint --regid=airlock-envoy-mint --clear-groups --no-new-privs -- .*airlock-envoy-mint mark tok-aaaaaaaaaaaa-rw locked a2" "$work/setpriv.log" \
+grep -q -- "--reuid=airlock-envoy-mint --regid=airlock-envoy-mint --clear-groups --no-new-privs -- /bin/bash /dev/fd/4 mark tok-aaaaaaaaaaaa-rw locked a2 .* fd4:.*/airlock-envoy-mint$" "$work/setpriv.log" \
   && grep -q 'inline_string: "airlock-envoy-locked a2"' "$R/mint/tokens/tok-aaaaaaaaaaaa-rw.yaml" && ok "lock: App tokens marked locked through setpriv as the mint account" || fail "mark via setpriv: $(cat "$work/setpriv.log")"
 ! grep -q "fds:.* 7 \| 9 " "$work/setpriv.log" && ok "root's lock files are closed in what it runs as the mint account" || fail "fds inherited: $(grep -o 'fds:.*' "$work/setpriv.log" | sort -u)"
 # A FIFO planted where a token file would be: root never reads it, so nothing hangs.

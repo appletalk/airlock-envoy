@@ -715,8 +715,14 @@ ck "mint: the token files the mint account's, group airlock-envoy 0640; no token
 x sh -c 'install -d -m 0700 /root/co && cp -a /repo/install /root/co/'
 out="$(x /root/co/install/airlock-envoy-apply --check 2>&1)" && rc=0 || rc=$?
 ck "mint: --check from a checkout the mint account can't enter still runs the App check (rc $rc)" \
-   '[ "$rc" = 0 ] && [[ "$out" == *"GitHub Apps (airlock-envoy-mint check)"* ]] && [[ "$out" != *"Permission denied"* ]] && [ -z "$(x find /run/airlock-envoy-mint -maxdepth 1 -name ".check*")" ]'
-x rm -rf /root/co
+   '[ "$rc" = 0 ] && [[ "$out" == *"app t-app: installation 678"* ]] && [[ "$out" == *"app t-papp: key locked"* ]] && [[ "$out" != *"Permission denied"* ]] && [ -z "$(x find /run/airlock-envoy-mint -maxdepth 1 -name ".check*")" ]'
+# ...and a site file with an App line whose token isn't minted yet (a read-only one for the same
+# repo): its token file is marked as the mint account from there too, before Envoy reads it.
+x sh -c "cp /etc/airlock-envoy/site.conf /root/new-site.conf && printf '%s\n' 'http $KIP:8443@n rules github-api ca t-k3s credential t-app repos-read example-org/r' 'ro @anthropic http://$KIP@n' 'client ro client' >> /root/new-site.conf"
+out="$(x /root/co/install/airlock-envoy-apply --check /root/new-site.conf 2>&1)" && rc=0 || rc=$?
+ck "mint: ...and with a new App line, its token file prepared as the mint account from there too (rc $rc)" \
+   '[ "$rc" = 0 ] && [[ "$out" != *"could not prepare"* ]] && [[ "$out" != *"Permission denied"* ]] && [[ "$out" == *"app t-app: installation 678"* ]]'
+x rm -rf /root/co /root/new-site.conf
 r="$(kreq "http://$KIP/repos/example-org/p")"
 ck "mint: a pass-key App not unlocked: 423 from Envoy: got $(tail -1 <<< "$r")" '[ "$(tail -1 <<< "$r")" = 423 ] && [[ "$r" == *"credential t-papp is locked"* ]]'
 x sh -c 'printf "t-papp %s\n" "$(base64 -w0 < /root/k/app.pem)" | airlock-envoy-cred receive' >/dev/null
