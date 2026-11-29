@@ -14,6 +14,10 @@ adds, or `web` to the public internet through a second Envoy that cannot dial pr
 addresses. Service credentials stay with Envoy, never in the box (only the box's own Claude
 login rides its tunnel); the site file decides what each socket allows.
 
+How it fits with claude-airlock, and one request followed from the box to the server:
+
+![claude-airlock is the room the agent works in: a container with one project folder and no network. airlock-envoy is the one door out: a proxy on the host that tunnels to exact hosts, or checks a plain HTTP request and adds the service token itself, or refuses, and logs each decision. One git push is followed through its five steps.](docs/together.svg)
+
 Each socket belongs to one user and carries one allowlist. Envoy never decrypts TLS. It offers
 two modes:
 
