@@ -9,14 +9,14 @@ A log rotates once it passes 100 MiB or once a day (an empty one never) to
 `access.jsonl-<YYYYmmddTHHMMSSZ>` (UTC), and the Envoy that writes it is asked to reopen its files
 (admin `POST /reopen_logs`). The newest rotated file stays uncompressed until the next rotation
 (Envoy flushes once a second, so a few lines can still land in it); older ones are `.gz`.
-- **Retention is by age only:** a rotated file is removed at that log's next rotation once it
-  is older than 180 days (by its modification time), never to make room. A flood of refused
+
+- **Retention is by age only:** a rotated file is removed at that log's next rotation once it is
+  older than 180 days (by its modification time), never to make room. A flood of refused
   requests rotates more often but can't push earlier evidence out; it costs disk instead (100
-  MiB is checked every 15 minutes, so a flood can outgrow it between checks). Kept 180 days,
-  a sustained flood adds up: at 100 MiB a rotation (roughly 10 MB compressed), 96 rotations a
-  day is about 1 GB a day per log. A separate
-  filesystem for `/var/log/airlock-envoy` and `/var/log/airlock-envoy-web`, or a disk-space alert, keeps a flood from filling
-  `/var`.
+  MiB is checked every 15 minutes, so a flood can outgrow it between checks). Kept 180 days, a
+  sustained flood adds up: at 100 MiB a rotation (roughly 10 MB compressed), 96 rotations a day
+  is about 1 GB a day per log. A separate filesystem for `/var/log/airlock-envoy` and
+  `/var/log/airlock-envoy-web`, or a disk-space alert, keeps a flood from filling `/var`.
 - **Reopen:** each run first asks both Envoys to reopen their logs, so a reopen that failed
   once (Envoy still writing the rotated file) heals at the next run. A failed run shows in
   `systemctl status airlock-envoy-logrotate`.
