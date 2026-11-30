@@ -148,7 +148,7 @@ ck "envoy and the box socket active" '[ "$(x systemctl is-active airlock-envoy a
 # ignore the key): checked where the distribution has it.
 if [ "$(x systemctl --version | awk 'NR == 1 { print $2 }')" -ge 253 ]; then
   x sh -c 'cat > /root/t-logfilter.sh' <<'EOF'
-printf '%s\n' "    'authorization', 'Bearer T-LEAK-1'" "  'Proxy-Authorization', 'Basic T-LEAK-2'" "authorization: Bearer T-LEAK-3" "    ':authority', 't-kept'"
+printf '%s\n' "    'authorization', 'Bearer T-LEAK-1'" "  'Proxy-Authorization', 'Basic T-LEAK-2'" "authorization: Bearer T-LEAK-3" "    'x-api-key', 'T-LEAK-4'" "    'other', 'sk-ant-oat01-T-LEAK-5'" "    ':authority', 't-kept'"
 EOF
   x sh -c '{ printf "[Service]\nType=oneshot\nExecStart=/bin/sh /root/t-logfilter.sh\n"; grep "^LogFilterPatterns=" /etc/systemd/system/airlock-envoy.service; } > /etc/systemd/system/t-logfilter.service && systemctl daemon-reload && systemctl start t-logfilter.service' || true
   x journalctl --sync 2>/dev/null || true
@@ -549,7 +549,7 @@ httpget() {  # httpget <socket> <url>: a plain-HTTP request through a box socket
     curl -s -x http://127.0.0.1:3128 "$1"; kill %1; wait' "$1" "$2" 2>/dev/null
 }
 ck "plain HTTP: airlock-envoy-cred root 0755, the GraphQL and MCP checks installed, credentials and ca dirs root:airlock-envoy 0750" \
-   '[ "$(x stat -c %U:%G:%a /usr/local/sbin/airlock-envoy-cred)" = root:root:755 ] && x test -r /usr/local/share/airlock-envoy/github-graphql.lua && x test -r /usr/local/share/airlock-envoy/mcp-tools.lua && [ "$(x stat -c %U:%G:%a /etc/airlock-envoy/credentials)" = root:airlock-envoy:750 ] && [ "$(x stat -c %U:%G:%a /etc/airlock-envoy/ca)" = root:airlock-envoy:750 ]'
+   '[ "$(x stat -c %U:%G:%a /usr/local/sbin/airlock-envoy-cred)" = root:root:755 ] && x test -r /usr/local/share/airlock-envoy/github-graphql.lua && x test -r /usr/local/share/airlock-envoy/mcp-tools.lua && x test -r /usr/local/share/airlock-envoy/anthropic-intercept.lua && [ "$(x stat -c %U:%G:%a /etc/airlock-envoy/credentials)" = root:airlock-envoy:750 ] && [ "$(x stat -c %U:%G:%a /etc/airlock-envoy/ca)" = root:airlock-envoy:750 ]'
 site "http httpbin.org rules any credential t-cred" "extra @anthropic example.com:443 http://httpbin.org" "client extra client"
 cfg="$(x sha256sum /etc/airlock-envoy/envoy.yaml)"
 out="$(x airlock-envoy-apply 2>&1)" && rc=0 || rc=$?

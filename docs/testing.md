@@ -22,10 +22,12 @@ suites, which need no podman.
 | `test/ca.sh` | The interception CA (`airlock-envoy-ca`): the dry run, every stop before a step (nothing installed, no key left), mint and rotate, the certificates' extensions and name constraints, the guard that refuses a CA vouching for another name, `status` and `check` against the clock and on broken sets; then the set in a real Envoy as SDS files, with Node (`NODE_EXTRA_CA_CERTS`) and Python as clients, rotated without a restart, and an Envoy left on an older set noticed (needs openssl; the Envoy part also envoy, node, python3, curl) |
 | `test/mint-e2e.sh` | GitHub App credentials in a real Envoy: locked, unlocked through `unlock`, each route its own live token, the read route's token read-only, lock revoking (needs envoy, python3, openssl, curl) |
 | `luajit test/mcp-tools-check.lua` | The MCP tool check of `tools` and `deny-tools`: bodies, replies, worst-case time |
+| `luajit test/anthropic-intercept-check.lua` | The interception's request check (`install/anthropic-intercept.lua`): the body walk (escapes, nesting, repeated keys, the value and depth caps), the path list, the `off`/`log`/`enforce` levers, the filter itself with a stand-in handle (refusals, warnings, fail closed), the usage scan |
+| `test/intercept-e2e.sh` | Interception in a real Envoy: a rendered site with an intercepting listener on the defaults, one with `paths enforce content log`, one plain tunnel; certificates from `airlock-envoy-ca`, a stand-in for both hosts (`test/intercept/upstream.py`, TLS 1.3); model calls, a stream not held back and its usage read after gzip, every refusal with nothing upstream, the Host pin, OAuth only on platform, no upgrades, an 8 MiB request, the log lines (listener, user, rule, type, tokens, the CONNECT joined), no token or body written (needs envoy, python3, openssl, curl, socat, jq) |
 | `test/mcp-e2e.sh` | The `mcp` rules in a real Envoy against a stand-in MCP server (`test/mcp-up.py`, TLS): JSON and event-stream answers, the session header, the GET stream and its idle close, DELETE, every refusal with nothing upstream, the tool lists, the rate limit, a locked credential, a POST stream past 120 s (needs envoy, python3, openssl, curl; a little over 2 minutes, `LONG=<seconds>` shortens it) |
 | `test/run-envoy.sh test/site.conf` then `test/site-checks.sh` | Site listeners, each reaching exactly its own list |
 
-The suites that run a real Envoy (`protect-e2e`, `cred-e2e`, `mint-e2e`, `mcp-e2e`) start it as
+The suites that run a real Envoy (`protect-e2e`, `cred-e2e`, `mint-e2e`, `mcp-e2e`, `intercept-e2e`) start it as
 the units run it: under MemoryDenyWriteExecute (`test/mdwe-exec.py`: `prctl(PR_SET_MDWE)`, Linux
 6.3+; without it a `skip` line, a failure with `REQUIRE_MDWE=1` as in CI) with one worker, and
 end by checking it is still running with no Lua panic. `cred-e2e` and `mcp-e2e` drive a few
@@ -47,7 +49,7 @@ it) in parallel. Alongside them it runs shellcheck, the site-details checks
 (`scripts/private-names-check --tree HEAD`, skipped without a private pattern list, and the
 checker's own tests, `test/private-names-check-test.sh`), the parser, the GraphQL check, the
 `protect` checks, the MCP checks (`mcp-tools-check.lua`, `mcp-e2e.sh`), the pass credential suites (`cred-backends`, `cred-e2e`), the App suites
-(`mint`, `mint-e2e`), the interception CA (`ca`), t2 and the site checks, then prints each suite's result and time. The
+(`mint`, `mint-e2e`), the interception CA (`ca`), interception (`anthropic-intercept-check.lua`, `intercept-e2e`), t2 and the site checks, then prints each suite's result and time. The
 suites besides the install tests run one after another; about four minutes in all (the MCP
 end-to-end test streams for over two) on a
 20-thread workstation.

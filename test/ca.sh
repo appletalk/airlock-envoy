@@ -36,14 +36,17 @@ sed -e "s#^DIR=/etc/airlock-envoy/intercept\$#DIR=$D#" \
     -e 's#^    getent group airlock-envoy >/dev/null || die .*#    :#' \
     -e "s#^now() { date +%s; }#now() { cat $work/clock 2>/dev/null || date +%s; }#" \
     -e "s#^LOCK=/run/airlock-envoy-ca.lock #LOCK=$work/lock #" \
+    -e "s#^APPLY=/usr/local/sbin/airlock-envoy-apply #APPLY=$work/apply-stub #" \
     -e "s#^  installing=1\$#  ls -A \"\$tmp\" > $work/at-install; stat -c '%a %n' \"\$tmp\" \"\$tmp\"/* > $work/at-install.modes; installing=1#" \
     -e 's#^    mv -f "$new" "$DIR/$h.yaml"$#    [ "$h" != "${FAIL_MV:-}" ] || false\n&#' \
     -e 's#^  installing=2$#&; [ -z "${KILL_AFTER_INSTALL:-}" ] || kill -TERM $$; [ -z "${FAIL_AFTER_INSTALL:-}" ] || false#' \
     -e 's#^    new="$(mktemp "$DIR/.new.XXXXXX")"$#&; k=$((${k:-0} + 1)); [ -z "${KILL_MID_INSTALL:-}" ] || [ "$k" != 2 ] || kill -TERM $$#' \
     install/airlock-envoy-ca > "$work/ca"
-[ "$(grep -c "$work" "$work/ca")" = 6 ] && grep -q 'FAIL_MV' "$work/ca" && grep -q 'FAIL_AFTER_INSTALL' "$work/ca" && grep -q 'KILL_MID_INSTALL' "$work/ca" && grep -q '^need_root() { :; }' "$work/ca" && grep -q '^own() { :; }' "$work/ca" \
+[ "$(grep -c "$work" "$work/ca")" = 7 ] && grep -q 'FAIL_MV' "$work/ca" && grep -q 'FAIL_AFTER_INSTALL' "$work/ca" && grep -q 'KILL_MID_INSTALL' "$work/ca" && grep -q '^need_root() { :; }' "$work/ca" && grep -q '^own() { :; }' "$work/ca" \
   && grep -q 'exec 3< "$TTY"' "$work/ca" && ! grep -q '>&3$' "$work/ca" && ! grep -q 'getent group' "$work/ca" \
   || { echo "FAIL the test copy's substitutions didn't take"; exit 1; }
+# airlock-envoy-apply, stood in for: records how it was called; fails with APPLY_FAILS set.
+printf '#!/bin/sh\necho "$*" >> %s/apply-calls\n[ -z "${APPLY_FAILS:-}" ]\n' "$work" > "$work/apply-stub"; chmod +x "$work/apply-stub"
 ca() { bash "$work/ca" "$@"; }
 states() { grep -cE 'at step [0-9]|before step 1|during the install|after the install' <<< "$1"; }
 answer() { printf '%b' "$1" > "$work/answers"; }
@@ -87,6 +90,7 @@ out="$(ca mint 2>&1)"; rc=$?
   && [ "$(states "$out")" = 0 ] && [[ "$out" != *"failed"* ]] \
   && ok "mint answered mint, Enter, Enter: installed, no state line" || fail "mint (rc $rc): $out"
 [ "$(shm_dirs)" = "$before" ] && ok "no temporary directory left" || fail "temporary directories left: $(shm_dirs)"
+[ "$(cat "$work/apply-calls" 2>/dev/null)" = "--publish-ca" ] && ok "after the install: airlock-envoy-apply --publish-ca, once" || fail "publish call: $(cat "$work/apply-calls" 2>/dev/null)"
 ! grep -qE '^(ca|probe-[a-z]+)\.key$' "$work/at-install" && grep -q '^ca.crt$' "$work/at-install" && grep -q '^api.anthropic.com.key$' "$work/at-install" \
   && [ -z "$(awk '$1 != 600 && $1 != 700' "$work/at-install.modes")" ] \
   && ok "at the install step the CA and probe keys are gone already (only the leaves' keys left), everything there 0600/0700" || fail "at the install: $(tr '\n' ' ' < "$work/at-install")"
@@ -177,11 +181,12 @@ answer 'mint\n\n\n'
 out="$(ca rotate 2>&1)"; rc=$?
 [ "$rc" != 0 ] && diff -r "$D" "$work/set1" >/dev/null && ok "rotate answered Enter at the install (needs the word): stopped" || fail "rotate Enter (rc $rc): $out"
 answer 'mint\n\nrotate\n'
-out="$(ca rotate --days 30 2>&1)"; rc=$?
+out="$(APPLY_FAILS=1 bash "$work/ca" rotate --days 30 2>&1)"; rc=$?
 fp2="$(openssl x509 -noout -fingerprint -sha256 -in "$D/ca.crt")"
 [ "$rc" = 0 ] && [ "$fp2" != "$fp1" ] && [[ "$out" == *"Next: restart the boxes"* ]] \
   && ! leaf api.anthropic.com | openssl verify -CAfile "$work/set1/ca.crt" >/dev/null 2>&1 \
-  && ok "rotate --days 30: a new CA, the old CA no longer verifies the leaves" || fail "rotate (rc $rc): $out"
+  && [[ "$out" == *"publishing the CA failed"*"airlock-envoy-apply --publish-ca"* ]] \
+  && ok "rotate --days 30: a new CA, the old CA no longer verifies the leaves; a failed publish only warns" || fail "rotate (rc $rc): $out"
 out="$(ca check 2>&1)"; rc=$?
 [ "$rc" = 0 ] && [[ "$out" == *"(29 days)"* || "$out" == *"(30 days)"* ]] && ok "check after rotate: 30 days" || fail "check after rotate (rc $rc): $out"
 rm -f "$D"/*; out="$(ca rotate --dry-run 2>&1)"; rc=$?

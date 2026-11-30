@@ -50,6 +50,11 @@
 #               (airlock-envoy-web) whose kernel filter refuses every non-public address.
 #               An exact entry above still wins; internal names and IP literals never match.
 #
+# intercept <listener> anthropic prepare|on [paths off|log|enforce] [content off|log|enforce]
+#             decrypt that listener's tunnels to the anthropic hosts (airlock-envoy-ca makes the
+#             certificates): prepare publishes the CA beside its socket, on also reads and
+#             checks every request (see parse_intercept below)
+#
 # Two site-wide lines say what "internal" is, for web, beyond the built-in lists:
 #
 #   internal-name  corp.example  lab.example.net     names (and their subdomains) web refuses
@@ -1976,6 +1981,9 @@ EOF
               suppress_envoy_headers: true
 EOF
 }
+# The routes Envoy answers itself (direct_response) turn the request check off: it would refuse
+# them first, with its own reason. Every route that goes upstream carries the check's settings;
+# a route without them is refused by the check (missing settings read as enforce).
 # One internal listener per intercepting listener and host: Envoy ends the box's TLS with the
 # host's certificate from airlock-envoy-ca (an SDS file: a rotation is read within a second, no
 # restart), reads each request, and sends what passes on to the real host. Its own listener per
@@ -2031,6 +2039,7 @@ EOF
               - name: no-upgrade
                 match: { prefix: "/", headers: [{ name: upgrade, present_match: true }] }
                 direct_response: { status: 400, body: { inline_string: "{\\"type\\":\\"error\\",\\"error\\":{\\"type\\":\\"invalid_request_error\\",\\"message\\":\\"airlock-envoy: upgrades are refused here\\"}}" } }
+                typed_per_filter_config: { anthropic-intercept: { "@type": type.googleapis.com/envoy.extensions.filters.http.lua.v3.LuaPerRoute, disabled: true } }
 EOF
       if [ "$h" = platform.claude.com ]; then
         cat <<EOF
@@ -2042,6 +2051,7 @@ EOF
               - name: deny-path
                 match: { prefix: "/" }
                 direct_response: { status: 400, body: { inline_string: "{\\"type\\":\\"error\\",\\"error\\":{\\"type\\":\\"invalid_request_error\\",\\"message\\":\\"airlock-envoy: platform.claude.com is open for /v1/oauth/ only here\\"}}" } }
+                typed_per_filter_config: { anthropic-intercept: { "@type": type.googleapis.com/envoy.extensions.filters.http.lua.v3.LuaPerRoute, disabled: true } }
 EOF
       else
         cat <<EOF
@@ -2059,6 +2069,7 @@ EOF
               - name: misdirected
                 match: { prefix: "/" }
                 direct_response: { status: 421, body: { inline_string: "airlock-envoy: this tunnel is for $h only\\n" } }
+                typed_per_filter_config: { anthropic-intercept: { "@type": type.googleapis.com/envoy.extensions.filters.http.lua.v3.LuaPerRoute, disabled: true } }
 EOF
       icept_filters "$first"
       first=0

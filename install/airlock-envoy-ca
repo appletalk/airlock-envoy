@@ -50,6 +50,7 @@ make_tmp() {
   mkdir -m 0700 "$tmp" || { tmp=""; die "could not make a temporary directory in /dev/shm"; }
 }
 LOCK=/run/airlock-envoy-ca.lock   # one mint or rotate at a time
+APPLY=/usr/local/sbin/airlock-envoy-apply   # publishes the CA beside intercepting listeners' sockets
 
 # --- reading a set -------------------------------------------------------------------------
 # The leaf certificate out of <host>.yaml (written by install_set below, one PEM per line).
@@ -461,6 +462,10 @@ INTRO
   echo "           not after $(openssl x509 -noout -enddate -in "$DIR/ca.crt" | cut -d= -f2)"
   echo "The CA key is destroyed. airlock-envoy-ca status shows the set; the daily check warns"
   echo "$WARN_DAYS and $CRIT_DAYS days before it expires."
+  # The new CA beside the socket of each listener with an intercept line (none: nothing to do).
+  if [ -x "$APPLY" ]; then
+    "$APPLY" --publish-ca || echo "warning: publishing the CA failed (above): run sudo airlock-envoy-apply --publish-ca" >&2
+  fi
   [ "$op" != rotate ] || echo "Next: restart the boxes of every intercepting listener (they still trust the old CA)."
   finished=1
 }

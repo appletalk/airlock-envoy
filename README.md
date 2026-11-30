@@ -184,6 +184,7 @@ That gives alice a socket at `/run/airlock-envoy/alice/infra.sock`. A fuller exa
 | `internal-net <CIDR>...` | Site-wide: IPv4 or IPv6 ranges `web` refuses, beyond the built-ins. |
 | `http <host> rules <preset> ...` | Site-wide: defines a plain-HTTP destination. |
 | `log-journal on\|off` | Site-wide: every access log line also goes to the journal (default off). See [docs/audit-log.md](docs/audit-log.md#the-journal-copy). |
+| `intercept <listener> anthropic prepare\|on [paths off\|log\|enforce] [content off\|log\|enforce]` | Decrypt that listener's tunnels to the built-in `anthropic` hosts. See [Interception](#interception). |
 
 Rules that matter most (full list in [docs/site-file.md](docs/site-file.md)):
 
@@ -201,8 +202,40 @@ Rules that matter most (full list in [docs/site-file.md](docs/site-file.md)):
 - **Name listeners after their user** (`alice-infra`, `agent-infra`) so the name in a box's
   config says whose it is.
 - **Strict syntax.** Lowercase names, explicit ports, no wildcards, URLs or Windows line
-  endings, and no IPv6 destinations. `admin`, `client`, `http`, `internal-name`, `internal-net`, `log-journal` and `anthropic` are reserved as
+  endings, and no IPv6 destinations. `admin`, `client`, `http`, `intercept`, `internal-name`, `internal-net`, `log-journal` and `anthropic` are reserved as
   listener names, and `web` is a destination. A bad line stops the apply with its line number.
+
+### Interception
+
+By default a box's connection to Anthropic is a tunnel Envoy can't read. With an `intercept`
+line, Envoy ends the box's TLS for `api.anthropic.com` and `platform.claude.com` with
+certificates from its own throwaway CA ([`airlock-envoy-ca`](#the-interception-ca)), reads and
+checks each request, and makes its own TLS connection to the real host (TLS 1.3, the
+post-quantum `X25519MLKEM768` key exchange only, the host's certificate verified). Each request
+gets a log line: who, the endpoint (without its query), the model, the token counts, and what
+the check said.
+
+```
+agent-web  @anthropic
+client agent-web agent
+intercept agent-web anthropic prepare
+```
+
+- **`prepare`** puts the CA beside the listener's socket (`/run/airlock-envoy/<user>/<listener>.ca.crt`)
+  for the box launcher, and changes nothing else. **`on`** also routes the listener's tunnels
+  to those two hosts through the check. Turn it on in that order: `prepare`, restart the
+  user's boxes (a box trusts the CA from its start, through `NODE_EXTRA_CA_CERTS`, Claude Code
+  only), then `on`. Turn it off the other way round: `on` back to `prepare` first. No line is the plain tunnel.
+- **Two families of rules, each `off`, `log` or `enforce`.** `paths`: the endpoints Claude Code
+  uses (default `log`: an endpoint not on the list passes, its line says `would_refuse`).
+  `content`: what Anthropic would fetch or reach for the box (server-side web search and
+  fetch, MCP servers, documents by URL, the web domain check), and bodies that can't be read
+  (default `enforce`: refused with 400 `invalid_request_error`, never sent on). Remote
+  Control's event upload is exempt from the reach-out rules. Any error in the check refuses.
+- **The endpoint list is a first draft** from one lab run. Leave `paths` on `log` until the
+  log shows what a week of real use needs, then `enforce`.
+- `platform.claude.com` is open for `/v1/oauth/` only, and its bodies (the login exchange) are
+  never read. Each tunnel answers for its own host only (421), and upgrades are refused.
 
 ### Applying
 
@@ -606,7 +639,9 @@ path its rules don't allow), so boxed Claude can report the cause instead of gue
 - **Data sent to Anthropic itself.** The box holds a Claude login and can talk to
   `api.anthropic.com`, so it can put data into requests there, including with an API key for
   someone else's account, or by asking server-side tools such as web fetch to reach a URL.
-  Without decrypting TLS, the proxy cannot see or stop this.
+  Without [interception](#interception), the proxy cannot see or stop this. With it, the
+  server-side reach-out is refused and every request is logged, but what the box writes into
+  a prompt still goes to Anthropic.
 - **The login in the box.** The tunnel carries the box's own credential; it does not hold or
   inject one.
 - **Data sent anywhere public, through `web`.** A listener with `web` can reach any public host;
@@ -633,9 +668,11 @@ path its rules don't allow), so boxed Claude can report the cause instead of gue
 |---|---|---|
 | `/run/airlock-envoy/<user>/<listener>.sock` | airlock-envoy, ACL: owner and `<user>` rw | The socket a box gets, one per listener |
 | `/run/airlock-envoy/<user>/<listener>.clients` | root, 0644 | The listener's client manifest |
+| `/run/airlock-envoy/<user>/<listener>.ca.crt` | root, 0644 | The interception CA, for a listener with an `intercept` line (copied from `/etc/airlock-envoy/clients/`) |
 | `/run/airlock-envoy/<user>/` | root, 0700, ACL: `<user>` r-x | That user's sockets and manifests; no other user may enter or list it |
 | `/run/airlock-envoy/` | root, 0755 | Made by each socket's start, for the users' directories |
 | `/etc/systemd/system/airlock-envoy-proxy@<listener>.socket.d/client.conf` | root, 0644 | The listener's socket path and its user's uid, from the site file |
+| `/etc/systemd/system/airlock-envoy-proxy@<listener>.socket.d/ca.conf` | root, 0644 | Copies the listener's interception CA beside its socket when it starts (none: nothing) |
 | `/etc/airlock-envoy/site.conf` | yours to write; root:airlock-envoy 0640 when installed by apply | This host's listeners |
 | `/etc/airlock-envoy/envoy.yaml`, `allowed` | root:airlock-envoy, 0640 | Rendered config; what was last applied |
 | `/etc/airlock-envoy/stopped` | root, 0644 | The kill switch, while it exists |
@@ -654,7 +691,7 @@ path its rules don't allow), so boxed Claude can report the cause instead of gue
 | `/usr/local/sbin/airlock-envoy-apply`, `airlock-envoy-cred`, `airlock-envoy-mint`, `airlock-envoy-ca` | root, 0755 | The apply tool, the credential helper, the minter, the interception CA |
 | `/etc/airlock-envoy/intercept/` | root:airlock-envoy, 0750 | The interception set: `ca.crt` (0644) and `<host>.yaml` (0640, a leaf and its key as an SDS secret) |
 | `/etc/airlock-envoy/logrotate.conf` | root, 0644 | Log rotation, run by its own timer (not `/etc/logrotate.d`) |
-| `/usr/local/share/airlock-envoy/github-graphql.lua`, `git-protect.lua`, `mcp-tools.lua` | root, 0644 | The GitHub GraphQL write check; the push check of `protect`; the MCP tool check |
+| `/usr/local/share/airlock-envoy/github-graphql.lua`, `git-protect.lua`, `mcp-tools.lua`, `anthropic-intercept.lua` | root, 0644 | The GitHub GraphQL write check; the push check of `protect`; the MCP tool check; the request check of an intercepted tunnel |
 | `/var/lib/airlock-envoy/logrotate.status` | root | Log rotation's state |
 | `/etc/airlock-envoy-web/envoy.yaml` | root:airlock-envoy-web, 0640 (dir 0750) | The web Envoy's config, while a listener lists `web` (before the web account: `/etc/airlock-envoy/envoy-web.yaml`, removed by apply) |
 | `/etc/systemd/system/airlock-envoy-web.service.d/site.conf` | root, 0644 | Web's kernel filter: the site's `internal-net`, the resolvers allowed |

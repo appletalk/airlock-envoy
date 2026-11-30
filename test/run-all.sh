@@ -1,7 +1,7 @@
 #!/bin/bash
 # Every test, as fast as this machine allows: the install test on each distribution at once,
 # and alongside them, one after another, shellcheck, the site-details checks, the parser, the
-# GraphQL, protect and MCP checks, the credential, App and interception-CA suites, t2 and the site checks (these two
+# GraphQL, protect and MCP checks, the credential, App, interception-CA and interception suites, t2 and the site checks (these two
 # share one test Envoy).
 # Prints each suite's result and time; exits non-zero if any failed. Logs stay in a temp dir.
 # Usage: test/run-all.sh [distro...]     default: arch debian ubuntu-26.04
@@ -56,6 +56,11 @@ mcp() {  # the MCP tool check under LuaJIT, then the mcp rules end to end (a lit
   mdwe_luajit test/mcp-tools-check.lua && test/mcp-e2e.sh
 }
 # shellcheck disable=SC2329  # run via run()
+intercept() {  # the interception's request check under LuaJIT, then interception end to end
+  command -v luajit >/dev/null || { echo "skipped: no luajit"; return 3; }
+  mdwe_luajit test/anthropic-intercept-check.lua && test/intercept-e2e.sh
+}
+# shellcheck disable=SC2329  # run via run()
 protect() {  # the push check of protected branches: its parser under LuaJIT, then end to end
   command -v luajit >/dev/null || { echo "skipped: no luajit"; return 3; }
   mdwe_luajit test/git-protect-check.lua && test/protect-e2e.sh
@@ -73,10 +78,11 @@ protect() {  # the push check of protected branches: its parser under LuaJIT, th
   run mint test/mint.sh
   run mint-e2e test/mint-e2e.sh
   run ca test/ca.sh
+  run intercept intercept
   with_envoy t2 test/t2.conf test/t2-checks.sh
   with_envoy site-checks test/site.conf test/site-checks.sh
 } &
-order=(shellcheck private-names private-names-check apply-parse install-all graphql protect mcp cred-backends cred-e2e mint mint-e2e ca t2 site-checks "${order[@]}")
+order=(shellcheck private-names private-names-check apply-parse install-all graphql protect mcp cred-backends cred-e2e mint mint-e2e ca intercept t2 site-checks "${order[@]}")
 wait
 failed=0
 for name in "${order[@]}"; do

@@ -1,0 +1,196 @@
+#!/bin/bash
+# Interception end to end: a site file with three listeners on the built-in anthropic hosts (a:
+# intercept on, the defaults paths log and content enforce; e: paths enforce, content log; p: no
+# intercept line, the plain tunnel), its rendered config run by a real Envoy, a certificate set
+# from airlock-envoy-ca, a stand-in for both hosts (test/intercept/upstream.py, TLS 1.3, that
+# counts what reaches it), and clients the way a box sends: CONNECT through the listener's
+# socket. No network. Runs as any user, no podman or root. Needs envoy, python3, openssl,
+# curl, socat, jq.
+# Checks read "<condition> && ok ... || fail ...": ok always succeeds.
+# shellcheck disable=SC2015
+set -u
+cd "$(dirname "$0")/.." || exit
+repo=$PWD
+for t in envoy python3 openssl curl socat jq; do command -v "$t" >/dev/null || { echo "skipped: no $t"; exit 3; }; done
+work="$(mktemp -d)"
+pids=()
+# shellcheck disable=SC2329  # run by the trap
+cleanup() { kill "${pids[@]}" 2>/dev/null; wait 2>/dev/null; if [ -n "${KEEP:-}" ]; then echo "kept $work"; else rm -rf "$work"; fi; }
+trap cleanup EXIT
+fails=0
+ok()   { echo "ok   $1"; }
+fail() { echo "FAIL $1"; fails=$((fails+1)); }
+PXA=18301 PXE=18302 PXP=18303
+TOKEN="Bearer sk-ant-oat01-FAKETOKEN-0123456789abcdefghijklmnopqrstuvwxyz"
+cd "$work" || exit
+
+# The interception certificates, made by airlock-envoy-ca (its paths moved here, as test/ca.sh does).
+mkdir intercept
+# shellcheck disable=SC2016  # the tool's own text
+sed -e "s#^DIR=/etc/airlock-envoy/intercept\$#DIR=$work/intercept#" -e "s#^TTY=/dev/tty\$#TTY=$work/answers#" \
+    -e "s#^LOCK=/run/airlock-envoy-ca.lock #LOCK=$work/ca.lock #" -e "s#^APPLY=/usr/local/sbin/airlock-envoy-apply #APPLY=/bin/true #" \
+    -e 's#^need_root() {.*#need_root() { :; }#' -e 's#^own() {.*#own() { :; }#' \
+    -e 's#{ exec 3<> "$TTY"; }#{ exec 3< "$TTY"; }#' -e 's#>&3$#>\&2#' \
+    -e 's#^    getent group airlock-envoy >/dev/null || die .*#    :#' "$repo/install/airlock-envoy-ca" > ca-tool
+printf 'mint\n\n\n' > answers
+bash ca-tool mint > ca.out 2>&1 && [ -f intercept/ca.crt ] || { echo "FAIL minting the certificates:"; tail -5 ca.out; exit 1; }
+
+# The stand-in's own certificate, from a CA of its own: what Envoy's upstream leg must trust.
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout up-ca.key -out up-ca.pem -days 2 -subj /CN=upstream-test-ca 2>/dev/null
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout up.key -out up.csr -subj /CN=api.anthropic.com 2>/dev/null
+printf 'subjectAltName=DNS:api.anthropic.com,DNS:platform.claude.com\nauthorityKeyIdentifier=keyid:always\n' > up.ext
+openssl x509 -req -in up.csr -CA up-ca.pem -CAkey up-ca.key -CAcreateserial -out up.pem -days 2 -extfile up.ext 2>/dev/null
+python3 -I "$repo/test/intercept/upstream.py" up.pem up.key up.port up.count 2>up.err & pids+=($!)
+for _ in $(seq 50); do [ -s up.port ] && break; sleep 0.1; done
+UP=$(cat up.port)
+upcount() { cat up.count 2>/dev/null || echo 0; }
+
+cat > site <<'EOF'
+a @anthropic
+e @anthropic
+p @anthropic
+client a t
+client e t
+client p t
+intercept a anthropic on
+intercept e anthropic on paths enforce content log
+EOF
+"$repo/install/airlock-envoy-apply" --render site > rendered.yaml || { echo "FAIL render"; exit 1; }
+sed -e "s#/run/airlock-envoy-internal/#$work/#" -e "s#/etc/airlock-envoy/intercept#$work/intercept#g" \
+    -e "s#address: \"api.anthropic.com\", port_value: 443#address: \"127.0.0.1\", port_value: $UP#" \
+    -e "s#address: \"platform.claude.com\", port_value: 443#address: \"127.0.0.1\", port_value: $UP#" \
+    -e "s#/etc/ssl/certs/ca-certificates.crt#$work/up-ca.pem#" \
+    -e "s#path: /var/log/airlock-envoy/access.jsonl#path: $work/access.jsonl#" rendered.yaml > envoy.yaml
+[ "$(grep -c "port_value: $UP" envoy.yaml)" -ge 4 ] && ! grep -q '/etc/airlock-envoy/intercept' envoy.yaml \
+  && ok "render: the intercepting listeners' upstreams and certificates moved here" || fail "the test config"
+
+# Envoy as the units run it: under MemoryDenyWriteExecute (test/mdwe-exec.py) with one worker.
+mdwe=(python3 -I "$repo/test/mdwe-exec.py") under="under MemoryDenyWriteExecute"
+"${mdwe[@]}" true 2>/dev/null; rc=$?
+if [ "$rc" = 3 ] && [ "${REQUIRE_MDWE:-}" != 1 ]; then
+  echo "skip MemoryDenyWriteExecute: the kernel lacks PR_SET_MDWE (Linux 6.3+); Envoy runs without it"; mdwe=() under="WITHOUT MemoryDenyWriteExecute"
+elif [ "$rc" != 0 ]; then fail "test/mdwe-exec.py true: exit $rc"; mdwe=(); fi
+"${mdwe[@]}" envoy -c envoy.yaml --concurrency 1 --disable-hot-restart -l warning > envoy.log 2>&1 & envoy_pid=$!; pids+=("$envoy_pid")
+for _ in $(seq 100); do [ -S a.sock ] && [ -S e.sock ] && [ -S p.sock ] && break; sleep 0.1; done
+[ -S a.sock ] || { echo "FAIL Envoy did not start:"; tail -20 envoy.log; exit 1; }
+# A box reaches its socket through a local TCP port, as the box's own relay does.
+for x in a:$PXA e:$PXE p:$PXP; do
+  socat "TCP-LISTEN:${x#*:},bind=127.0.0.1,reuseaddr,fork" "UNIX-CONNECT:$work/${x%%:*}.sock" 2>/dev/null & pids+=($!)
+done
+for _ in $(seq 50); do curl -s -o /dev/null "http://127.0.0.1:$PXP/" && break; sleep 0.1; done
+ok "Envoy $under, one worker"
+
+CA=$work/intercept/ca.crt
+# HTTP/1.1 to Envoy, as Claude Code chose in the lab (with HTTP/2 offered): the upstream leg
+# speaks the client's protocol, and the stand-in speaks HTTP/1.1 only.
+cx() { local px=$1; shift; curl -s --http1.1 --max-time 20 -x "http://127.0.0.1:$px" --cacert "$CA" "$@"; }
+post() {  # post <proxy port> <path> <body> [curl args]: the status
+  local px=$1 path=$2 body=$3; shift 3
+  cx "$px" -o "$work/resp" -w '%{http_code}' -H "authorization: $TOKEN" -H 'content-type: application/json' --data-binary "$body" "$@" "https://api.anthropic.com$path"
+}
+
+# 1. Passes: a model call, the answer's usage read, upstream TLS 1.3 verified.
+code=$(post "$PXA" /v1/messages '{"model":"claude-test","messages":[{"role":"user","content":"hi"}]}')
+[ "$code" = 200 ] && [ "$(jq -r .model resp)" = claude-test ] && ok "a model call through listener a passes" || fail "model call: $code $(cat resp)"
+# 2. A stream: not held back, gzip unpacked toward the box, its usage read; the client's Accept-Encoding upstream unchanged.
+out="$(python3 -I "$repo/test/intercept/client.py" sse "$PXA" "$CA" 2>&1)"
+first=$(jq -r .first <<< "$out" 2>/dev/null)
+[ "$(jq -r .status <<< "$out" 2>/dev/null)" = 200 ] && awk -v f="$first" 'BEGIN { exit !(f < 0.8) }' \
+  && [ "$(jq -r '.events | join(",")' <<< "$out")" = "message_start,content_block_delta,message_delta,message_stop" ] \
+  && ok "a stream streams (first event at ${first}s, the fake pauses 1 s after it)" || fail "stream: $out"
+out="$(cx "$PXA" -H "authorization: $TOKEN" -H 'accept-encoding: gzip, br' https://api.anthropic.com/v1/models)"
+[ "$(jq -r .accept_encoding <<< "$out" 2>/dev/null)" = "gzip, br" ] && [ "$(jq -r .saw_authorization <<< "$out")" = true ] \
+  && ok "the box's Accept-Encoding and its login reach upstream unchanged" || fail "headers upstream: $out"
+# 3. A TLS 1.2 client is refused.
+cx "$PXA" --tls-max 1.2 -o /dev/null https://api.anthropic.com/v1/models; rc=$?
+[ "$rc" = 35 ] && ok "a TLS 1.2 client is refused (curl 35)" || fail "TLS 1.2 client: curl $rc"
+# 4. Content (enforce on a): reach-out refused with 400, never upstream.
+before=$(upcount)
+for b in \
+  '{"model":"m","tools":[{"type":"web_search_20250305","name":"w"}],"messages":[]}' \
+  '{"model":"m","tools":[{"type":"web_fetch_20250910","name":"w"}],"messages":[]}' \
+  '{"model":"m","mcp_servers":[{"type":"url","url":"https://example.org/sse","name":"x"}],"messages":[]}' \
+  '{"model":"m","messages":[{"role":"user","content":[{"type":"document","source":{"type":"url","url":"https://example.org/a.pdf"}}]}]}' \
+  '{"requests":[{"custom_id":"a","params":{"model":"m","tools":[{"type":"web_search_20250305","name":"w"}],"messages":[]}}]}'; do
+  code=$(post "$PXA" /v1/messages "$b")
+  [ "$code" = 400 ] && [ "$(jq -r .error.type resp)" = invalid_request_error ] && ok "refused (400 invalid_request_error): ${b:0:60}" || fail "not refused ($code): $b"
+done
+[ "$(upcount)" = "$before" ] && ok "none of them reached upstream" || fail "a refused request reached upstream"
+code=$(post "$PXA" /v1/messages '{"model":"m","messages":[{"role":"assistant","content":[{"type":"web_search_tool_result","tool_use_id":"x","content":[]}]}]}')
+[ "$code" = 200 ] && ok "a past web-search result in the conversation passes" || fail "false positive: $code"
+printf '{"model":"m","tools":[{"type":"web_search_20250305","name":"w"}]}' | gzip > gz.json
+code=$(cx "$PXA" -o /dev/null -w '%{http_code}' -H 'content-type: application/json' -H 'content-encoding: gzip' --data-binary @gz.json https://api.anthropic.com/v1/messages)
+[ "$code" = 400 ] && ok "a compressed body refused (400)" || fail "gzip body: $code"
+for b in 'not json' '[1,2]' '{"model":"m",'; do
+  code=$(post "$PXA" /v1/messages "$b"); [ "$code" = 400 ] && ok "an unreadable body refused: $b" || fail "unreadable '$b': $code"
+done
+python3 -I -c 'print("{\"a\":" + "[" * 300 + "]" * 300 + "}")' > deep.json
+code=$(cx "$PXA" -o /dev/null -w '%{http_code}' -H 'content-type: application/json' --data-binary @deep.json https://api.anthropic.com/v1/messages)
+[ "$code" = 400 ] && ok "a body nested 300 deep refused" || fail "deep body: $code"
+code=$(cx "$PXA" -o /dev/null -w '%{http_code}' 'https://api.anthropic.com/api/web/domain_info?domain=example.org')
+[ "$code" = 400 ] && ok "WebFetch's domain check refused" || fail "domain check: $code"
+code=$(cx "$PXA" -o /dev/null -w '%{http_code}' -X GET -H 'content-type: application/json' --data '{"a":1}' https://api.anthropic.com/v1/models)
+[ "$code" = 400 ] && ok "a body on GET refused" || fail "body on GET: $code"
+rc_body='{"events":[{"type":"system","subtype":"init","mcp_servers":[],"tools":["mcp__x__y"]}]}'
+code=$(post "$PXA" /v1/code/sessions/cse_017abc/worker/events "$rc_body")
+[ "$code" = 404 ] && ok "Remote Control's event upload naming MCP passes upstream (the fake's 404)" || fail "RC events: $code"
+# 5. Each tunnel answers for its own host only; platform for /v1/oauth/ only; no upgrades.
+code=$(cx "$PXA" -o /dev/null -w '%{http_code}' -H 'host: platform.claude.com' https://api.anthropic.com/v1/models)
+[ "$code" = 421 ] && ok "another Host inside the api tunnel refused (421)" || fail "Host via api: $code"
+code=$(cx "$PXA" -o /dev/null -w '%{http_code}' -H 'host: api.anthropic.com' https://platform.claude.com/v1/oauth/token)
+[ "$code" = 421 ] && ok "another Host inside the platform tunnel refused (421)" || fail "Host via platform: $code"
+code=$(cx "$PXA" -o resp -w '%{http_code}' -H 'content-type: application/x-www-form-urlencoded' --data 'grant_type=refresh_token&refresh_token=FAKETOKEN-REFRESH' https://platform.claude.com/v1/oauth/token)
+[ "$code" = 200 ] && ok "the token refresh on platform passes" || fail "token refresh: $code"
+code=$(cx "$PXA" -o /dev/null -w '%{http_code}' https://platform.claude.com/v1/organizations)
+[ "$code" = 400 ] && ok "platform outside /v1/oauth/ refused" || fail "platform other path: $code"
+out="$(python3 -I "$repo/test/intercept/client.py" ws "$PXA" "$CA" 2>&1)"
+# Envoy answers an upgrade the connection manager isn't set up for (403) before any route; the
+# no-upgrade route (400) is there should that ever change.
+st="$(jq -r .status <<< "$out" 2>/dev/null)"
+[[ "$st" == *" 400 "* || "$st" == *" 403 "* ]] && ok "a WebSocket upgrade refused ($st)" || fail "upgrade: $out"
+# 6. A large request passes whole.
+python3 -I -c 'import json; print(json.dumps({"model":"m","messages":[{"role":"user","content":"x" * (8 << 20)}]}))' > big.json
+code=$(cx "$PXA" -o resp -w '%{http_code}' -H 'content-type: application/json' --data-binary @big.json https://api.anthropic.com/v1/messages)
+[ "$code" = 200 ] && [ "$(jq -r .got_bytes resp)" = "$(stat -c %s big.json)" ] && ok "an 8 MiB request passes whole" || fail "large request: $code"
+# 7. Listener e: paths enforce, content log.
+code=$(cx "$PXE" -o /dev/null -w '%{http_code}' -H "authorization: $TOKEN" https://api.anthropic.com/v1/models)
+[ "$code" = 400 ] && ok "listener e (paths enforce): an endpoint not on the list refused" || fail "e unknown path: $code"
+before=$(upcount)
+code=$(post "$PXE" /v1/messages '{"model":"m","tools":[{"type":"web_search_20250305","name":"w"}],"messages":[]}')
+[ "$code" = 200 ] && [ "$(upcount)" != "$before" ] && ok "listener e (content log): a web tool passes upstream" || fail "e content log: $code"
+# 8. Listener p: no interception; the tunnel ends at the real host's certificate, not ours.
+code=$(curl -s --http1.1 --max-time 20 -x "http://127.0.0.1:$PXP" --cacert "$CA" -o /dev/null -w '%{http_code}' https://api.anthropic.com/v1/models); rc=$?
+code2=$(curl -s --http1.1 --max-time 20 -x "http://127.0.0.1:$PXP" --cacert "$work/up-ca.pem" -o /dev/null -w '%{http_code}' https://api.anthropic.com/v1/models)
+[ "$rc" = 60 ] && [ "$code2" = 200 ] && ok "listener p (no intercept line): the plain tunnel, the host's own certificate" || fail "p: rc $rc / $code2"
+
+# 9. The log (Envoy's file log is buffered: wait for the last request's line).
+L=access.jsonl
+for _ in $(seq 100); do
+  jq -e -s 'map(select(.listener == "e" and .would_refuse == "server-web-tool")) | length == 1' "$L" >/dev/null 2>&1 && break
+  sleep 0.1
+done
+il() { jq -c "select(.kind == \"intercept\")${1:-}" "$L"; }
+jq -e -s 'map(select(.kind == "intercept" and .listener == "a" and .user == "t" and .path == "/v1/messages" and .model == "claude-test" and .input_tokens == 11 and .output_tokens == 5 and .upstream_tls == "TLSv1.3")) | length >= 1' "$L" >/dev/null \
+  && ok "log: a's model call with listener, user, model, tokens, upstream TLS 1.3" || fail "log: model call line: $(il | head -2)"
+jq -e -s 'map(select(.kind == "intercept" and .stream == true and .output_tokens == 7 and .cache_read_tokens == 3)) | length == 1' "$L" >/dev/null \
+  && ok "log: the stream's usage, read after the gzip was unpacked" || fail "log: stream usage: $(il '| select(.stream != null)')"
+jq -e -s 'map(select(.kind == "intercept" and .refused == "server-web-tool" and .refused_type == "web_search_20250305" and .status == 400)) | length >= 2' "$L" >/dev/null \
+  && ok "log: refusals name the rule and the type" || fail "log: refusals: $(il '| select(.refused != null) | {refused, refused_type, status}')"
+jq -e -s 'map(select(.kind == "intercept" and .listener == "a" and .path == "/v1/models" and .would_refuse == "unknown-path" and .status == 200)) | length >= 1' "$L" >/dev/null \
+  && ok "log: on a (paths log) an unknown endpoint passed, would_refuse says so" || fail "log: would_refuse on a"
+jq -e -s 'map(select(.kind == "intercept" and .listener == "e" and .would_refuse == "server-web-tool")) | length == 1' "$L" >/dev/null \
+  && ok "log: on e (content log) the web tool passed, would_refuse says so" || fail "log: would_refuse on e"
+jq -e -s 'map(select(.kind == "intercept" and .exempt == "remote-control-events:mcp")) | length == 1' "$L" >/dev/null \
+  && ok "log: the Remote Control upload marked exempt" || fail "log: exempt"
+jq -e -s 'map(select(.kind == "intercept" and .query_keys == "domain" and .path == "/api/web/domain_info")) | length == 1' "$L" >/dev/null \
+  && ok "log: the path without its query, the query's keys only" || fail "log: query"
+conn=$(jq -r -s 'map(select(.kind == "intercept" and .path == "/v1/messages" and .model == "claude-test"))[0].connection' "$L")
+[ -n "$conn" ] && [ "$conn" != null ] && jq -e -s --arg c "$conn" 'map(select(.kind == null and (.connection | tostring) == $c and .method == "CONNECT" and .route == "intercept-api.anthropic.com" and .log_type == "DownstreamTunnelSuccessfullyEstablished")) | length == 1' "$L" >/dev/null \
+  && ok "log: an intercepted request joins its CONNECT line by connection id" || fail "log: connection join ($conn)"
+# 10. No credential anywhere Envoy wrote.
+! grep -rqa 'FAKETOKEN' access.jsonl envoy.log && ok "no login or refresh token in the log or Envoy's output" || fail "a token was written"
+! grep -qa '"refresh_token' access.jsonl && ! grep -qa 'xxxxxxxxxx' access.jsonl && ok "no request body in the log" || fail "a body in the log"
+kill -0 "$envoy_pid" 2>/dev/null && ! grep -qi 'panic\|lua error' envoy.log && ok "Envoy still running, no Lua error" || { fail "Envoy died or Lua failed"; tail -5 envoy.log; }
+
+echo "$fails failed"
+[ "$fails" = 0 ]

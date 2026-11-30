@@ -4,8 +4,8 @@ name: ci
 #
 #   lint     shellcheck, the pinned and verified one claude-airlock vendors.
 #   checks   everything that needs no podman: the parser, the Lua checks, protect, credentials
-#            App minting and the interception CA; the parser, protect-e2e, cred-e2e, mint-e2e, mcp-e2e
-#            and the CA's Envoy part with a real Envoy
+#            App minting, the interception CA and its request check; the parser, protect-e2e,
+#            cred-e2e, mint-e2e, mcp-e2e, intercept-e2e and the CA's Envoy part with a real Envoy
 #            installed by install-envoy.sh.
 #   install  the whole install in a systemd-booted container, per distribution.
 #   spike    t2 and the site checks from a box-shaped client, which builds on claude-airlock's
@@ -84,6 +84,7 @@ jobs:
       - run: python3 -I test/mdwe-exec.py luajit test/graphql-check.lua
       - run: python3 -I test/mdwe-exec.py luajit test/git-protect-check.lua
       - run: python3 -I test/mdwe-exec.py luajit test/mcp-tools-check.lua
+      - run: python3 -I test/mdwe-exec.py luajit test/anthropic-intercept-check.lua
       - run: |
           test/protect-e2e.sh | tee "$RUNNER_TEMP/protect-e2e.log"
           if grep '^skip' "$RUNNER_TEMP/protect-e2e.log"; then exit 1; fi
@@ -95,6 +96,7 @@ jobs:
           test/ca.sh | tee "$RUNNER_TEMP/ca.log"
           if grep '^skip' "$RUNNER_TEMP/ca.log"; then exit 1; fi
       - run: test/mcp-e2e.sh
+      - run: test/intercept-e2e.sh
 
   install:
     runs-on: ubuntu-latest
