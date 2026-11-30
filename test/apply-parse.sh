@@ -1218,6 +1218,10 @@ refuses "intercept: unknown family"       "unknown word 'tools'"        "${I}int
 refuses "intercept: bad lever"            "paths wants off, log or enforce" "${I}intercept a anthropic on paths both\n"
 refuses "intercept: a family twice"       "content given twice"         "${I}intercept a anthropic on content log content off\n"
 refuses "intercept: a family with no lever" "paths wants off, log or enforce" "${I}intercept a anthropic on paths\n"
+refuses "intercept on: another Anthropic name too" "can't also reach console.anthropic.com:443" "a @anthropic console.anthropic.com:443\nclient a t\nintercept a anthropic on\n"
+refuses "intercept on: the host on another port" "can't also reach api.anthropic.com:8443" "a @anthropic api.anthropic.com:8443\nclient a t\nintercept a anthropic on\n"
+refuses "intercept on: claude.ai"          "can't also reach claude.ai:443" "a @anthropic claude.ai:443\nclient a t\nintercept a anthropic on\n"
+lists "intercept prepare: other Anthropic names still allowed" 'a api.anthropic.com:443\na platform.claude.com:443\na console.anthropic.com:443\na client t' 'a @anthropic console.anthropic.com:443\nclient a t\nintercept a anthropic prepare\n'
 refuses "intercept: built-in listener"    "listener anthropic has no client"   "${I}intercept anthropic anthropic on\n"
 
 # prepare changes nothing in Envoy's config (it only publishes the CA); on, only that listener's.
@@ -1256,6 +1260,15 @@ if grep -q 'anthropic-intercept: { host: "api.anthropic.com", paths: "enforce", 
    && grep -q 'user: "u"' <<< "$two" && grep -q 'listener: "b"' <<< "$two"; then
   echo "ok   intercept: each listener's levers in its routes, the check inlined once per chain (platform's: nothing reads its body), each listener's own user in its lines"
 else echo "FAIL intercept: per-listener levers"; fails=$((fails+1)); fi
+printf 'w @anthropic web\nv @anthropic web\nclient w t\nclient v u\nintercept w anthropic on\nintercept v anthropic prepare\n' > "$work/site"
+web="$("$apply" --render-web "$work/site")"
+wl="$(sed -n '/name: "web-w"$/,/name: "web-v"$/p' <<< "$web")"; vl="$(sed -n '/name: "web-v"$/,$p' <<< "$web")"
+if grep -q 'value_match: { exact: "anthropic.com" }' <<< "$wl" && grep -q 'value_match: { suffix: ".anthropic.com" }' <<< "$wl" \
+   && grep -q 'value_match: { suffix: ".claude.ai" }' <<< "$wl" && ! grep -q 'anthropic.com' <<< "$vl" \
+   && ! grep -q 'name: envoy.filters.http.json_to_metadata' <<< "$on" && ! grep -q 'stop_accepting_requests' <<< "$on" \
+   && grep -q 'max_connections: 32$' <<< "$on" && grep -q 'reset_high_memory_stream' <<< "$on" && ! grep -q 'fixed_heap' <<< "$none"; then
+  echo "ok   intercept on with web: Anthropic's names refused as server names (prepare: not); no json_to_metadata, no site-wide refusal, 32 connections, the HTTP/2 reset; none of it without interception"
+else echo "FAIL intercept: web refusal or limits"; fails=$((fails+1)); fi
 grep -q 'anthropic-intercept: { host: "api.anthropic.com", paths: "log", content: "enforce", usage: "yes" }' <<< "$on" \
   && echo "ok   intercept: defaults paths log, content enforce" || { echo "FAIL intercept defaults"; fails=$((fails+1)); }
 if [ "$uid" -ge 1000 ]; then

@@ -65,6 +65,31 @@ do
   ok(ctx.count == 3 and ctx.types[1] == "bash_20250124" and ctx.types[2] == "text_editor_20250728", "the top-level tools counted, their types kept")
 end
 
+-- the decoding bounds, the model and stream for the log
+ok(why('{"' .. string.rep("a", 200) .. '":1,"model":"m"}') == "pass", "a long key: skipped, not decoded")
+ok(why('{"model":"m","tools":[{"type":"web_search_' .. string.rep("x", 300) .. '","name":"w"}]}') == "unreadable", "an overlong type value: unreadable")
+do
+  local _, ctx = why('{"model":"claude-opus-5-5","stream":true,"messages":[]}')
+  ok(ctx.model == "claude-opus-5-5" and ctx.stream == true, "model and stream read at the top level")
+  _, ctx = why('{"model":"a b\\"c","stream":false}')
+  ok(ctx.model == "other" and ctx.stream == false, "a model name with odd characters logged as other")
+  _, ctx = why('{"x":{"model":"inner"},"messages":[]}')
+  ok(ctx.model == nil, "a nested model is not the request's")
+end
+-- worst-case work at the size limit, with the compiler off as in Envoy
+do
+  if jit then jit.off() end
+  local function timed(body)
+    local t = os.clock(); pcall(T.check_body, body); return os.clock() - t
+  end
+  local unit = '{"type":"a"},'
+  local objs = '{"a":[' .. string.rep(unit, math.floor((T.MAX_BODY - 16) / #unit)) .. '0]}'
+  local esc = '{"' .. string.rep("\\u0041", math.floor((T.MAX_BODY - 16) / 6)) .. '":1}'
+  local t1, t2 = timed(objs), timed(esc)
+  ok(t1 < 1.5, string.format("16 MiB of small objects: %.2f s (the value cap stops it)", t1))
+  ok(t2 < 1.5, string.format("a 16 MiB escaped key: %.2f s (not decoded)", t2))
+end
+
 -- ---- paths ------------------------------------------------------------------------------------
 local A, P = "api.anthropic.com", "platform.claude.com"
 for _, c in ipairs({

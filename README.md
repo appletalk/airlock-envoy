@@ -236,6 +236,14 @@ intercept agent-web anthropic prepare
   log shows what a week of real use needs, then `enforce`.
 - `platform.claude.com` is open for `/v1/oauth/` only, and its bodies (the login exchange) are
   never read. Each tunnel answers for its own host only (421), and upgrades are refused.
+- **No other way to Anthropic** on an intercepting listener: apply refuses other entries under
+  `anthropic.com`, `claude.com` and `claude.ai` (or the two hosts on another port) there, and
+  its `web` profile refuses those names as server names. An Anthropic address given as an IP
+  entry, or a site fronting for Anthropic, can't be recognised: don't list one.
+- **Bounds**, per intercepting listener: a request up to 16 MiB, arriving whole within a minute;
+  32 connections per host (so at most 512 MiB held) and 8 HTTP/2 requests per connection; the
+  largest HTTP/2 streams reset when Envoy's heap passes 768 MiB. The check's own work stays
+  under a second for the worst body. Other listeners are not slowed or refused by them.
 
 ### Applying
 

@@ -78,6 +78,10 @@ SystemCallFilter=@system-service
 SystemCallFilter=mincore
 SystemCallFilter=~@privileged @resources
 LimitCORE=0
+# A backstop for the host: Envoy runs in tens of megabytes; interception holds requests for its
+# check (bounded per listener, see airlock-envoy-apply's icept_overload). Past this the kernel
+# ends Envoy and systemd starts it again (Restart=on-failure), so the host is never at risk.
+MemoryMax=4G
 LimitNOFILE=65536
 MemorySwapMax=0
 

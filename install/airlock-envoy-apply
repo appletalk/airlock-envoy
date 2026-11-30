@@ -84,6 +84,12 @@ WEB_DROPIN=/etc/systemd/system/airlock-envoy-web.service.d/site.conf
 SOCK_DIR=/run/airlock-envoy   # box sockets: <user>/<listener>.sock, one directory per user
 BUILTIN_INTERNAL_NAMES=(localhost local localdomain internal lan home.arpa)
 BUILTIN='anthropic api.anthropic.com:443 platform.claude.com:443'
+# The hosts an intercept line decrypts (the built-in anthropic group), and Anthropic's domains:
+# on an intercepting listener no other entry, and no web tunnel, may reach a name in them (each
+# would be a way to Anthropic around the check).
+ICEPT_HOSTS="${BUILTIN#anthropic }"
+ICEPT_HOSTS="${ICEPT_HOSTS//:443/}"
+ICEPT_DOMAINS="anthropic.com claude.com claude.ai"
 PER_LISTENER=128   # connections from boxes at once, per listener (so per profile)
 
 die() { echo "airlock-envoy-apply: $*" >&2; exit 1; }
@@ -762,6 +768,14 @@ check_intercept() {
     [ -n "${CLIENT[$l]:-}" ] || die "${IC_AT[$l]}: listener $l has no client (no socket): intercept a listener boxes connect to"
     for d in ${BUILTIN#anthropic }; do
       [[ " ${DESTS[$l]} " == *" $d "* ]] || die "${IC_AT[$l]}: listener $l doesn't reach $d (give it @anthropic): nothing to intercept"
+    done
+    [ "${INTERCEPT[$l]}" = on ] || continue
+    for d in ${DESTS[$l]}; do
+      [[ " ${BUILTIN#anthropic } " != *" $d "* ]] || continue
+      for n in $ICEPT_DOMAINS; do
+        [[ "${d%:*}" != "$n" && "${d%:*}" != *".$n" ]] \
+          || die "${IC_AT[$l]}: listener $l intercepts, so it can't also reach $d (another way to Anthropic around the check)"
+      done
     done
   done
 }
@@ -1865,13 +1879,11 @@ log_entries() {  # [5th: req_without_query, the formatter extension %REQ_WITHOUT
 # ---- interception (intercept <listener> anthropic on) -------------------------------------------
 # The intercepted hosts (the built-in anthropic group, port 443) and where airlock-envoy-ca keeps
 # their certificates: <host>.yaml, an SDS secret intercept-<host>, and ca.crt.
-ICEPT_HOSTS="${BUILTIN#anthropic }"
-ICEPT_HOSTS="${ICEPT_HOSTS//:443/}"
-ICEPT_MAX_BODY=33554432   # the Lua check's MAX_BODY: a request (the whole conversation) up to 32 MiB, the API's own limit
+ICEPT_MAX_BODY=16777216   # the Lua check's MAX_BODY: a request (the whole conversation) up to 16 MiB
 ICEPT_STREAMS=8           # HTTP/2 requests at a time on one intercepted tunnel
-ICEPT_HEAP=1073741824     # Envoy's heap: past 75% the HTTP/2 streams holding the most are reset, past 95% no new requests
+ICEPT_HEAP=1073741824     # Envoy's heap: past 75% the HTTP/2 streams holding the most buffered body are reset
 ICEPT_REQUEST_TIMEOUT=60  # seconds for a request to arrive whole (it is buffered for the check)
-ICEPT_CONNS=64            # intercepted connections at once, per listener and host
+ICEPT_CONNS=32            # intercepted connections at once, per listener and host: with MAX_BODY, 512 MiB held at most per listener
 icept_on() { [ "${INTERCEPT[$1]:-}" = on ]; }
 icept_any() { local l; for l in "${SOCKETS[@]}"; do icept_on "$l" && return 0; done; return 1; }
 icept_host() { [[ " $ICEPT_HOSTS " == *" ${1%:443} "* ]] && [[ "$1" == *:443 ]]; }   # icept_host <dest>
@@ -1902,8 +1914,8 @@ refused: "%DYNAMIC_METADATA(airlock.intercept:refused)%"
 refused_type: "%DYNAMIC_METADATA(airlock.intercept:refused_type)%"
 would_refuse: "%DYNAMIC_METADATA(airlock.intercept:would_refuse)%"
 exempt: "%DYNAMIC_METADATA(airlock.intercept:exempt)%"
-model: "%DYNAMIC_METADATA(anthropic:model):64%"
-stream: "%DYNAMIC_METADATA(anthropic:stream)%"
+model: "%DYNAMIC_METADATA(airlock.intercept:model):64%"
+stream: "%DYNAMIC_METADATA(airlock.intercept:stream)%"
 tool_count: "%DYNAMIC_METADATA(airlock.intercept:tool_count)%"
 typed_tools: "%DYNAMIC_METADATA(airlock.intercept:typed_tools)%"
 input_tokens: "%DYNAMIC_METADATA(airlock.intercept:input_tokens)%"
@@ -1929,7 +1941,7 @@ log_type: "%ACCESS_LOG_TYPE%"
 EOF
 }
 # The filters of an intercepting listener, the same on each (YAML anchor after the first): the
-# body's model and stream into metadata, the request check, the answers unpacked toward the box
+# request check (which also notes the model and stream for the log), the answers unpacked toward the box
 # (so the usage can be read; the request and the internet leg untouched), the router.
 icept_filters() {  # icept_filters <first: 1 or 0>
   if [ "$1" = 0 ]; then echo "          http_filters: *icept_filters"; return; fi
@@ -1937,17 +1949,8 @@ icept_filters() {  # icept_filters <first: 1 or 0>
   [ -r "$f" ] || die "intercept needs $f (install/install-service.sh installs it)"
   cat <<'EOF'
           http_filters: &icept_filters
-          # The request body's top-level model and stream, for the log (scalars only; the check
-          # below reads the rest).
-          - name: envoy.filters.http.json_to_metadata
-            typed_config:
-              "@type": type.googleapis.com/envoy.extensions.filters.http.json_to_metadata.v3.JsonToMetadata
-              request_rules:
-                rules:
-                - selectors: [{ key: model }]
-                  on_present: { metadata_namespace: anthropic, key: model, type: STRING }
-                - selectors: [{ key: stream }]
-                  on_present: { metadata_namespace: anthropic, key: stream, type: PROTOBUF_VALUE }
+          # (No json_to_metadata: it parses the whole body in memory, unbounded, before the check
+          # runs. The check reads the model and stream for the log itself.)
           - name: anthropic-intercept
             typed_config:
               "@type": type.googleapis.com/envoy.extensions.filters.http.lua.v3.Lua
@@ -2012,13 +2015,13 @@ EOF
               suppress_envoy_headers: true
 EOF
 }
-# Interception buffers whole requests (up to ICEPT_MAX_BODY each), so many at once could use
-# gigabytes. Bounds: ICEPT_CONNS connections per listener and host, ICEPT_STREAMS requests per
-# HTTP/2 connection, a minute for a request to arrive whole; and Envoy's heap: past 75% of
-# ICEPT_HEAP it resets the HTTP/2 streams holding the most buffered data (1 MiB and up are
-# tracked; HTTP/1.1 requests are not), and past 95% it takes no new requests (503) until held
-# ones finish or time out. The rest of Envoy keeps running; no out-of-memory kill. (Measured
-# under abuse, RSS runs to about 2.5 times the heap figure: allocator caches, passing buffers.)
+# Interception buffers whole requests (up to ICEPT_MAX_BODY each). Bounds, per intercepting
+# listener: over HTTP/1.1 one request per connection, ICEPT_CONNS connections per host (16 MiB x
+# 32 = 512 MiB held at most), each request whole within ICEPT_REQUEST_TIMEOUT; over HTTP/2
+# ICEPT_STREAMS requests per connection, and past 75% of ICEPT_HEAP Envoy resets the HTTP/2
+# streams holding the most buffered data (1 MiB and up are tracked; it doesn't track HTTP/1.1).
+# Nothing here refuses requests site-wide: one box's load must not stop another listener.
+# The service unit's MemoryMax is the last backstop for the host.
 icept_overload() {
   cat <<EOF
   - name: envoy.resource_monitors.fixed_heap
@@ -2031,10 +2034,6 @@ icept_overload() {
     triggers:
     - name: envoy.resource_monitors.fixed_heap
       scaled: { scaling_threshold: 0.75, saturation_threshold: 0.95 }
-  - name: envoy.overload_actions.stop_accepting_requests
-    triggers:
-    - name: envoy.resource_monitors.fixed_heap
-      threshold: { value: 0.95 }
 EOF
 }
 icept_listeners() {
@@ -2585,12 +2584,13 @@ EOF
                         - single_predicate: { input: { name: sni, typed_config: { "@type": type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.ServerNameInput } }, value_match: { exact: "$n" } }
 EOF
     done < <(web_http_names "$l")
-    # Interception on: the intercepted hosts never through web (a CONNECT to any name with their
-    # server name inside would be a tunnel nobody reads).
+    # Interception on: Anthropic's names never through web (a CONNECT to any name with one of
+    # them as the server name inside would be a tunnel to Anthropic nobody reads).
     if icept_on "$l"; then
-      for n in $ICEPT_HOSTS; do
+      for n in $ICEPT_DOMAINS; do
         cat <<EOF
                         - single_predicate: { input: { name: sni, typed_config: { "@type": type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.ServerNameInput } }, value_match: { exact: "$n" } }
+                        - single_predicate: { input: { name: sni, typed_config: { "@type": type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.ServerNameInput } }, value_match: { suffix: ".$n" } }
 EOF
       done
     fi

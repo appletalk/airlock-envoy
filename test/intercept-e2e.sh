@@ -66,7 +66,7 @@ sed -e "s#/run/airlock-envoy-internal/#$work/#" -e "s#/etc/airlock-envoy/interce
     -e "s#/etc/ssl/certs/ca-certificates.crt#$work/up-ca.pem#" \
     -e "s#path: /var/log/airlock-envoy/access.jsonl#path: $work/access.jsonl#" \
     -e "s#/run/airlock-envoy-web/#$work/web/#" -e "s#max_heap_size_bytes: 1073741824#max_heap_size_bytes: 268435456#" \
-    -e "s#request_timeout: 60s#request_timeout: 8s#" rendered.yaml > envoy.yaml
+    -e "s#request_timeout: 60s#request_timeout: 8s#" -e "s#max_connections: 32\$#max_connections: 6#" rendered.yaml > envoy.yaml
 mkdir web
 "$repo/install/airlock-envoy-apply" --render-web site | sed -e "s#/run/airlock-envoy-web/#$work/web/#" \
     -e "s#path: /var/log/airlock-envoy-web/web.jsonl#path: $work/web.jsonl#" > envoy-web.yaml || { echo "FAIL render-web"; exit 1; }
@@ -192,24 +192,66 @@ cx "$PXA" -o /dev/null -H 'content-type: application/json' --data '{"model":"SEC
 # inside another host's tunnel is refused by the web Envoy.
 out="$(python3 -I "$repo/test/intercept/client.py" connect "$PXW" "$CA" API.ANTHROPIC.COM:443 api.anthropic.com)"
 [ "$(jq -r .tls <<< "$out")" = ok ] && ok "w: CONNECT API.ANTHROPIC.COM:443 is intercepted (our certificate)" || fail "w uppercase: $out"
-out="$(python3 -I "$repo/test/intercept/client.py" connect "$PXW" "$CA" example.org:443 api.anthropic.com)"
-[[ "$(jq -r .tls <<< "$out")" == failed* || "$(jq -r .connect <<< "$out")" != *" 200 "* ]] && ok "w: api.anthropic.com as the server name in a web tunnel: refused ($(jq -r .tls <<< "$out"))" || fail "w web bypass: $out"
-out="$(python3 -I "$repo/test/intercept/client.py" connect "$PXW" "$CA" example.org:443 platform.claude.com)"
-[[ "$(jq -r .tls <<< "$out")" == failed* || "$(jq -r .connect <<< "$out")" != *" 200 "* ]] && ok "w: platform.claude.com likewise" || fail "w web bypass platform: $out"
-# 8e. Many large unfinished requests (HTTP/1.1): Envoy's heap limit (lowered here to 256 MiB)
-# stops taking new ones once what it holds reaches the limit; the held ones go when the request
-# timeout (lowered here to 8 s) ends them. Envoy stays up. (Its RSS runs above the heap figure:
-# allocator caches and the refused requests' passing buffers.)
+# (No network here, so a name web would dial fails anyway: the web Envoy's own log says whether
+# it was refused by name, route deny-internal-name, or tried, route web.)
+for n in api.anthropic.com platform.claude.com console.anthropic.com claude.ai; do
+  python3 -I "$repo/test/intercept/client.py" connect "$PXW" "$CA" example.org:443 "$n" >/dev/null
+done
+for _ in $(seq 50); do [ "$(grep -c '"route":"deny-internal-name"' web.jsonl 2>/dev/null)" -ge 4 ] && break; sleep 0.1; done
+[ "$(grep -c '"route":"deny-internal-name"' web.jsonl 2>/dev/null)" = 4 ] && ! grep -q '"route":"web"' web.jsonl \
+  && ok "w: Anthropic's names as the server name in a web tunnel refused by the web Envoy (4 of 4, none dialled)" || fail "w web bypass: $(cat web.jsonl 2>/dev/null)"
+# 8e. Many large unfinished requests (HTTP/1.1): the intercepting listener's connection cap
+# (lowered here from 32 to 6) holds what one listener can buffer; the held ones go when the
+# request timeout (lowered here to 8 s) ends them; another listener works throughout.
 peak=0
 ( while kill -0 "$envoy_pid" 2>/dev/null; do awk '/VmRSS/ { print $2 }' "/proc/$envoy_pid/status"; sleep 0.2; done > rss.txt ) & sampler=$!
-out="$(python3 -I "$repo/test/intercept/client.py" hog "$PXA" "$CA" 32 30 2>&1)"
-kill "$sampler" 2>/dev/null; wait "$sampler" 2>/dev/null
-peak=$(sort -n rss.txt | tail -1)
+python3 -I "$repo/test/intercept/client.py" hog "$PXA" "$CA" 16 15 > hog.out 2>&1 & hog=$!
+sleep 3
+code=$(curl -s --http1.1 --max-time 10 -x "http://127.0.0.1:$PXP" --cacert "$work/up-ca.pem" -o /dev/null -w '%{http_code}' https://api.anthropic.com/v1/models)
+code_e=$(post "$PXE" /v1/messages '{"model":"claude-test","messages":[]}')
+wait "$hog"; kill "$sampler" 2>/dev/null; wait "$sampler" 2>/dev/null
+out=$(cat hog.out); peak=$(sort -n rss.txt | tail -1)
 held=$(( $(jq -r .tunnels <<< "$out" 2>/dev/null || echo 0) - $(jq -r .cut <<< "$out" 2>/dev/null || echo 0) ))
-[ "$held" -ge 1 ] && [ "$held" -le 10 ] && kill -0 "$envoy_pid" 2>/dev/null \
-  && ok "32 tunnels x 30 MiB (960 MiB): Envoy held $held (about its 256 MiB heap limit), refused the rest; peak RSS $((peak / 1024)) MiB" || fail "memory: $out, held $held, peak ${peak} kB"
+[ "$held" -ge 1 ] && [ "$held" -le 6 ] && kill -0 "$envoy_pid" 2>/dev/null \
+  && ok "16 tunnels x 15 MiB on listener a: Envoy held $held (its cap), refused the rest; peak RSS $((peak / 1024)) MiB" || fail "memory: $out, held $held, peak ${peak} kB"
+[ "$code" = 200 ] && [ "$code_e" = 200 ] && ok "meanwhile listeners p (plain tunnel) and e (intercepting) answer normally" || fail "other listeners during the hog: p $code, e $code_e"
 for _ in $(seq 40); do code=$(post "$PXA" /v1/messages '{"model":"claude-test","messages":[]}'); [ "$code" = 200 ] && break; sleep 0.5; done
 [ "$code" = 200 ] && ok "once the held requests time out, a model call passes again" || fail "after the hog: $code"
+
+# 8f. Upstream variants, each with its own short Envoy run of the same config: a certificate for
+# another name (signed by the trusted CA), a server with X25519 only (no post-quantum hybrid),
+# and an HTTP/2 server (the pass path over HTTP/2 end to end).
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout other.key -out other.csr -subj /CN=other.example 2>/dev/null
+printf 'subjectAltName=DNS:other.example\n' > other.ext
+openssl x509 -req -in other.csr -CA up-ca.pem -CAkey up-ca.key -CAcreateserial -out other.pem -days 2 -extfile other.ext 2>/dev/null
+variant() {  # variant <name> <upstream port> <check...>: Envoy on that upstream, then the check
+  local name=$1 port=$2 vpid spid rc; shift 2
+  mkdir -p "v-$name"
+  sed -e "s#port_value: $UP#port_value: $port#g" -e "s#$work/\([a-z]*\)\.sock#$work/v-$name/\1.sock#g" \
+      -e "s#$work/admin.sock#$work/v-$name/admin.sock#" -e "s#$work/access.jsonl#$work/v-$name/access.jsonl#" envoy.yaml > "v-$name/envoy.yaml"
+  envoy -c "v-$name/envoy.yaml" --concurrency 1 --disable-hot-restart --base-id $((20 + RANDOM % 1000)) -l error > "v-$name/envoy.log" 2>&1 & vpid=$!
+  for _ in $(seq 100); do [ -S "v-$name/a.sock" ] && break; sleep 0.1; done
+  socat "TCP-LISTEN:18399,bind=127.0.0.1,reuseaddr,fork" "UNIX-CONNECT:$work/v-$name/a.sock" 2>/dev/null & spid=$!
+  for _ in $(seq 50); do curl -s -o /dev/null http://127.0.0.1:18399/ && break; sleep 0.1; done
+  "$@"; rc=$?
+  kill "$spid" "$vpid" 2>/dev/null; wait "$spid" "$vpid" 2>/dev/null
+  return "$rc"
+}
+vcode() { curl -s "$@" --max-time 20 -x http://127.0.0.1:18399 --cacert "$CA" -o "$work/vresp" -w '%{http_code}' -H 'content-type: application/json' --data '{"model":"claude-test","messages":[]}' https://api.anthropic.com/v1/messages; }
+openssl s_server -quiet -accept 18398 -cert other.pem -key other.key -tls1_3 -www > /dev/null 2>&1 & ssl1=$!
+c=$(variant badname 18398 vcode --http1.1); kill "$ssl1" 2>/dev/null; wait "$ssl1" 2>/dev/null
+[ "$c" = 503 ] && ok "an upstream certificate for another name (from a trusted CA): refused (503)" || fail "wrong upstream name: $c"
+openssl s_server -quiet -accept 18397 -cert up.pem -key up.key -tls1_3 -groups X25519 -www > /dev/null 2>&1 & ssl2=$!
+c=$(variant x25519 18397 vcode --http1.1); kill "$ssl2" 2>/dev/null; wait "$ssl2" 2>/dev/null
+[ "$c" = 503 ] && ok "an upstream offering X25519 only (no X25519MLKEM768): refused (503)" || fail "X25519-only upstream: $c"
+if command -v node >/dev/null; then
+  node "$repo/test/intercept/h2-upstream.js" up.pem up.key h2.port > h2.err 2>&1 & h2=$!
+  for _ in $(seq 50); do [ -s h2.port ] && break; sleep 0.1; done
+  c=$(variant h2 "$(cat h2.port)" vcode --http2); kill "$h2" 2>/dev/null; wait "$h2" 2>/dev/null
+  [ "$c" = 200 ] && [ "$(jq -r .protocol vresp)" = 2.0 ] && ok "HTTP/2 end to end: the box's HTTP/2 goes upstream as HTTP/2, the call passes" || fail "HTTP/2 pass: $c $(cat vresp)"
+else
+  echo "skip HTTP/2 end to end: no node"
+fi
 
 # 9. The log (Envoy's file log is buffered: wait for the last request's line).
 L=access.jsonl

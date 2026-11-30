@@ -43,11 +43,17 @@ local NS = "airlock.intercept"
 local find, sub, byte, char, floor, lower, match = string.find, string.sub, string.byte, string.char, math.floor, string.lower, string.match
 
 -- Bounds on the work one request can cause (the check runs on Envoy's worker threads, which
--- every listener shares). 32 MiB is the API's own request limit; Envoy's buffer limit on the
--- listener (the same size) stops a larger body first, with 413.
-M.MAX_BODY = 33554432
+-- every listener shares): 16 MiB a request, the nesting, and the values walked (with the
+-- decoding bounds below, a worst-case body costs well under a second). Envoy's buffer limit on
+-- the listener (the same size) stops a larger body first, with 413.
+M.MAX_BODY = 16777216
 M.MAX_DEPTH = 256
-M.MAX_VALUES = 2000000
+M.MAX_VALUES = 250000
+-- Keys and type values are decoded (escapes resolved); every other string is only skipped. A key
+-- longer than MAX_KEY_RAW bytes as sent can't decode to any key this looks at (the longest is 11
+-- characters, 66 bytes fully escaped), so it isn't decoded; a type value that long is refused.
+M.MAX_KEY_RAW = 128
+M.MAX_TYPE_RAW = 256
 
 -- ---- paths (DRAFT: from the lab's summary; complete from the log before enforcing) ----------
 -- Each entry: methods ("*" for any) and a Lua pattern for the path without its query, anchored.
@@ -163,6 +169,18 @@ local function trip(ctx, why, what)
   if why and not ctx.why then ctx.why, ctx.what = why, what end
 end
 
+-- A key, decoded if short enough to matter (else "": it matches nothing), and the index after it.
+local function read_key(s, i)
+  local e = skip_string(s, i)
+  if e - i - 2 > M.MAX_KEY_RAW then return "", e end
+  return read_string(s, i)
+end
+-- A model name for the log: plain characters, short; else "other".
+function M.model_name(v)
+  if type(v) == "string" and #v <= 64 and find(v, "^[%w%._:%-]+$") then return v end
+  return "other"
+end
+
 local walk
 walk = function(s, i, depth, ctx, tools_entry, parent)
   if depth > M.MAX_DEPTH then error("too deep") end
@@ -187,7 +205,7 @@ walk = function(s, i, depth, ctx, tools_entry, parent)
     while true do
       if byte(s, i) ~= 34 then error("key expected") end
       local key
-      key, i = read_string(s, i)
+      key, i = read_key(s, i)
       i = ws(s, i)
       if byte(s, i) ~= 58 then error("colon expected") end
       i = ws(s, i + 1)
@@ -195,10 +213,20 @@ walk = function(s, i, depth, ctx, tools_entry, parent)
       if k == "mcp_servers" then trip(ctx, "mcp", "mcp_servers") end
       if k == "packages" and parent == "config" then trip(ctx, "sandbox-egress", "packages") end
       if key == "type" and byte(s, i) == 34 then
+        if skip_string(s, i) - i - 2 > M.MAX_TYPE_RAW then error("type too long") end
         local v
         v, i = read_string(s, i)
         trip(ctx, M.verdict_for_type(v, parent), v)
         if tools_entry then ctx.types[#ctx.types + 1] = v end
+      elseif depth == 1 and key == "model" and byte(s, i) == 34 then
+        -- The model, for the log (Envoy's json_to_metadata would parse the whole body in memory
+        -- first, unbounded).
+        local e = skip_string(s, i)
+        if e - i - 2 <= M.MAX_TYPE_RAW then ctx.model = M.model_name((read_string(s, i))) else ctx.model = "other" end
+        i = e
+      elseif depth == 1 and key == "stream" and (find(s, "^true", i) or find(s, "^false", i)) then
+        ctx.stream = find(s, "^true", i) ~= nil
+        i = walk(s, i, depth + 1, ctx, false, k)
       elseif depth == 1 and key == "tools" and byte(s, i) == 91 then
         i = ws(s, i + 1)
         if byte(s, i) == 93 then
@@ -343,6 +371,7 @@ local function check_request(h)
   local shown = {}
   for k, ty in ipairs(ctx.types) do if k <= 32 then shown[#shown + 1] = M.plain(lower(ty)) end end
   out.tool_count, out.typed_tools = ctx.count, table.concat(shown, ",")
+  out.model, out.stream = ctx.model, ctx.stream
   if ctx.why then
     r = rule(ctx.why, M.plain(lower(ctx.what or ""))); if r then out.refuse = r end
   end
@@ -371,6 +400,8 @@ function envoy_on_request(h)
     if out.exempt then dm:set(NS, "exempt", out.exempt) end
     if out.tool_count then dm:set(NS, "tool_count", out.tool_count) end
     if out.typed_tools and out.typed_tools ~= "" then dm:set(NS, "typed_tools", out.typed_tools) end
+    if out.model then dm:set(NS, "model", out.model) end
+    if out.stream ~= nil then dm:set(NS, "stream", out.stream) end
   end)
   if not okm then return refuse(h, "check-error") end
   if out.refuse then return refuse(h, out.refuse.why, out.refuse.what) end
