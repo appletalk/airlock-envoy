@@ -30,10 +30,11 @@ sed -e "s#^DIR=/etc/airlock-envoy/intercept\$#DIR=$D#" \
     -e 's#^    getent group airlock-envoy >/dev/null || die .*#    :#' \
     -e "s#^now() { date +%s; }#now() { cat $work/clock 2>/dev/null || date +%s; }#" \
     -e "s#^LOCK=/run/airlock-envoy-ca.lock #LOCK=$work/lock #" \
-    -e "s#^  installing=1\$#  ls -A \"\$tmp\" > $work/at-install; installing=1#" \
+    -e "s#^  installing=1\$#  ls -A \"\$tmp\" > $work/at-install; stat -c '%a %n' \"\$tmp\" \"\$tmp\"/* > $work/at-install.modes; installing=1#" \
+    -e 's#^    mv -f "$new" "$DIR/$h.yaml"$#    [ -z "${FAIL_MV:-}" ] || [ "$h" != platform.claude.com ] || false\n&#' \
     -e 's#^    new="$(mktemp "$DIR/.new.XXXXXX")"$#&; k=$((${k:-0} + 1)); [ -z "${KILL_MID_INSTALL:-}" ] || [ "$k" != 2 ] || kill -TERM $$#' \
     install/airlock-envoy-ca > "$work/ca"
-[ "$(grep -c "$work" "$work/ca")" = 6 ] && grep -q 'KILL_MID_INSTALL' "$work/ca" && grep -q '^need_root() { :; }' "$work/ca" && grep -q '^own() { :; }' "$work/ca" \
+[ "$(grep -c "$work" "$work/ca")" = 6 ] && grep -q 'FAIL_MV' "$work/ca" && grep -q 'KILL_MID_INSTALL' "$work/ca" && grep -q '^need_root() { :; }' "$work/ca" && grep -q '^own() { :; }' "$work/ca" \
   && grep -q 'exec 3< "$TTY"' "$work/ca" && ! grep -q '>&3$' "$work/ca" && ! grep -q 'getent group' "$work/ca" \
   || { echo "FAIL the test copy's substitutions didn't take"; exit 1; }
 ca() { bash "$work/ca" "$@"; }
@@ -48,9 +49,10 @@ t="$(sed -n 's/^HOSTS=(\(.*\)).*/\1/p' install/airlock-envoy-ca)"
 
 # --- dry run, refusals, stops -----------------------------------------------------------------
 out="$(ca mint --dry-run 2>&1)"; rc=$?
-[ "$rc" = 0 ] && [ ! -e "$D" ] && [[ "$out" == *"Step 5: install"* ]] && [[ "$out" == *"nameConstraints=critical,permitted;DNS:api.anthropic.com,excluded;DNS:.api.anthropic.com,permitted;DNS:platform.claude.com,excluded;DNS:.platform.claude.com,excluded;IP:0.0.0.0/0.0.0.0,excluded;IP:::/::"* ]] \
+[ "$rc" = 0 ] && [ ! -e "$D" ] && [[ "$out" == *"Step 5: install"* ]] && [[ "$out" == *"nameConstraints=critical,permitted;DNS:api.anthropic.com,excluded;DNS:.api.anthropic.com,permitted;DNS:platform.claude.com,excluded;DNS:.platform.claude.com,permitted;URI:.invalid,permitted;email:.invalid,excluded;IP:0.0.0.0/0.0.0.0,excluded;IP:::/::"* ]] \
+  && [[ "$out" == *"authorityKeyIdentifier=keyid:always"* ]] && [[ "$out" == *"keyUsage=critical,digitalSignature"* ]] \
   && [[ "$out" == *"Dry run: nothing was made or changed."* ]] \
-  && ok "mint --dry-run: every step and its commands, nothing made" || fail "mint --dry-run (rc $rc): $out"
+  && ok "mint --dry-run: every step and its commands (the leaves' key identifiers and usage among them), nothing made" || fail "mint --dry-run (rc $rc): $out"
 out="$(bash install/airlock-envoy-ca rotate --dry-run 2>&1)"
 [[ "$out" == *"replacing the current set"* ]] && [[ "$out" == *"until it is"*"restarted with the new CA"* ]] \
   && ok "rotate --dry-run (the installed tool, as a plain user) says running boxes break until restarted" || fail "rotate --dry-run: $out"
@@ -73,11 +75,12 @@ done
 # --- mint -------------------------------------------------------------------------------------
 answer 'mint\n\n\n'
 out="$(ca mint 2>&1)"; rc=$?
-[ "$rc" = 0 ] && [[ "$out" == *"Installed: CA sha256 "* ]] && [[ "$out" == *"probe.api.anthropic.com and IP:127.0.0.1 fail on the name constraint"* ]] \
+[ "$rc" = 0 ] && [[ "$out" == *"Installed: CA sha256 "* ]] && [[ "$out" == *"the 5 probes (DNS:probe.invalid DNS:probe.api.anthropic.com IP:127.0.0.1 URI:https://probe.example/ email:probe@probe.example) fail on the name constraint"* ]] \
   && ok "mint answered mint, Enter, Enter: installed" || fail "mint (rc $rc): $out"
 [ "$(shm_dirs)" = "$before" ] && ok "no temporary directory left" || fail "temporary directories left: $(shm_dirs)"
 ! grep -qE '^(ca|probe-[a-z]+)\.key$' "$work/at-install" && grep -q '^ca.crt$' "$work/at-install" && grep -q '^api.anthropic.com.key$' "$work/at-install" \
-  && ok "at the install step the CA and probe keys are gone already (only the leaves' keys left)" || fail "at the install: $(tr '\n' ' ' < "$work/at-install")"
+  && [ -z "$(awk '$1 != 600 && $1 != 700' "$work/at-install.modes")" ] \
+  && ok "at the install step the CA and probe keys are gone already (only the leaves' keys left), everything there 0600/0700" || fail "at the install: $(tr '\n' ' ' < "$work/at-install")"
 [ "$(find "$D" -mindepth 1 -printf '%f\n' | sort | tr '\n' ' ')" = "api.anthropic.com.yaml ca.crt platform.claude.com.yaml " ] \
   && [ "$(stat -c %a "$D" "$D/ca.crt" "$D/api.anthropic.com.yaml" "$D/platform.claude.com.yaml" | tr '\n' ' ')" = "750 644 640 640 " ] \
   && ok "the set: ca.crt 0644, a 0640 yaml per host, in a 0750 directory" || fail "the set: $(ls -la "$D")"
@@ -101,7 +104,9 @@ for h in api.anthropic.com platform.claude.com; do
   lt="$(leaf "$h" | openssl x509 -noout -text)"
   leaf "$h" | openssl verify -x509_strict -purpose sslserver -verify_hostname "$h" -CAfile "$D/ca.crt" >/dev/null 2>&1 \
     && [[ "$lt" == *"DNS:$h"* ]] && [[ "$lt" != *"DNS:$h, "* ]] && [[ "$lt" == *"CA:FALSE"* ]] && [[ "$lt" == *"Authority Key Identifier"* ]] \
-    && ok "$h: verifies strictly against ca.crt, its name the only SAN, not a CA, AKI set" || fail "$h leaf: $lt"
+    && [[ "$lt" == *"X509v3 Key Usage: critical"*"Digital Signature"* ]] && [[ "$lt" == *"TLS Web Server Authentication"* ]] \
+  && [ "$(( ($(date -d "$(leaf "$h" | openssl x509 -noout -enddate | cut -d= -f2)" +%s) - $(date +%s)) / 86400 ))" -le 90 ] \
+    && ok "$h: verifies strictly against ca.crt, its name the only SAN, not a CA, AKI, digitalSignature only, serverAuth, 90 days" || fail "$h leaf: $lt"
 done
 end_ca="$(date -d "$(openssl x509 -noout -enddate -in "$D/ca.crt" | cut -d= -f2)" +%s)"
 d=$(( (end_ca - $(date +%s)) / 86400 ))
@@ -138,9 +143,16 @@ clock $((end_ca - 3 * 86400 + 1)); out="$(ca check 2>&1)"; rc=$?
 clock $((end_ca - 13 * 86400 - 3600)); out="$(ca check 2>&1)"; rc=$?
 [ "$rc" = 1 ] && [[ "$out" == "interception CA expires in 13 days "*"sudo airlock-envoy-ca rotate"* ]] \
   && ok "check 13 days before: exit 1, the rotate command in the line" || fail "check 13 days before (rc $rc): $out"
-out="$(JOURNAL_STREAM=1:1 bash "$work/ca" check 2>&1)"
+jcheck() {  # check with stdout a file whose device:inode JOURNAL_STREAM names (as systemd does)
+  local js rc; : > "$work/jout"; js="${1:-$(stat -c %d:%i "$work/jout")}"
+  JOURNAL_STREAM="$js" bash "$work/ca" check > "$work/jout" 2>&1; rc=$?
+  cat "$work/jout"; return "$rc"
+}
+out="$(jcheck)"
 [[ "$out" == "<4>interception CA expires in 13 days"* ]] && ok "check under systemd: a warning-priority journal line" || fail "check journal priority: $out"
-clock $((end_ca - 2 * 86400 - 3600)); out="$(JOURNAL_STREAM=1:1 bash "$work/ca" check 2>&1)"; rc=$?
+out="$(jcheck 1:1)"
+[[ "$out" == "interception CA expires in 13 days"* ]] && ok "an inherited JOURNAL_STREAM that isn't stdout: no priority prefix" || fail "inherited JOURNAL_STREAM: $out"
+clock $((end_ca - 2 * 86400 - 3600)); out="$(jcheck)"; rc=$?
 [ "$rc" = 2 ] && [[ "$out" == "<2>interception CA expires in 2 days"* ]] && ok "check 2 days before: exit 2, critical priority" || fail "check 2 days (rc $rc): $out"
 clock $((end_ca + 60)); out="$(ca check 2>&1)"; rc=$?
 [ "$rc" = 2 ] && [[ "$out" == *"EXPIRED"* ]] && ok "check after expiry: exit 2, EXPIRED" || fail "check expired (rc $rc): $out"
@@ -224,6 +236,24 @@ out="$(ca status 2>&1)"; ca check >/dev/null 2>&1; rc=$?
 [[ "$out" == *"stray"*".new.AbC123"* ]] && [[ "$out" == *"stray"*"notes.txt"* ]] && [ "$rc" = 0 ] \
   && ok "stray files: status names them, check still exit 0" || fail "stray (rc $rc): $out"
 rm -f "$D/.new.AbC123" "$D/notes.txt"
+mv "$D/api.anthropic.com.yaml" "$work/swap"; mv "$D/platform.claude.com.yaml" "$D/api.anthropic.com.yaml"; mv "$work/swap" "$D/platform.claude.com.yaml"
+out="$(ca status 2>&1)"; ca check >/dev/null 2>&1; rc=$?
+[[ "$out" == *"api.anthropic.com"*"BROKEN: not-for-api.anthropic.com"* ]] && [ "$rc" = 2 ] && ok "leaf files swapped: broken (not for that host), exit 2" || fail "swapped (rc $rc): $out"
+cp -a "$work/set1/." "$D/"; echo garbage > "$D/ca.crt"
+out="$(ca status 2>&1)"; ca check >/dev/null 2>&1; rc=$?
+[[ "$out" == *"CA        unreadable"* ]] && [ "$rc" = 2 ] && ok "a corrupt ca.crt: unreadable (not missing), exit 2" || fail "corrupt ca.crt (rc $rc): $out"
+rm -f "$D"/*; : > "$D/.new.Zz9"
+out="$(ca status 2>&1)"
+[[ "$out" == *"stray"*".new.Zz9"* ]] && ok "only a leftover .new file: status names it (not \"no CA minted\")" || fail ".new only: $out"
+rm -f "$D/.new.Zz9"; cp -a "$work/set1/." "$D/"
+out="$(ca mint --dry-run 2>&1)"
+[[ "$out" == *"a real mint would refuse"* ]] && ok "mint --dry-run over a set: says a real mint would refuse" || fail "dry run over a set: $out"
+answer 'mint\n\nrotate\n'; out="$(FAIL_MV=1 bash "$work/ca" rotate 2>&1)"; rc=$?
+s="$(ca status 2>&1)"
+[ "$rc" != 0 ] && [[ "$out" == *"the install failed partway"*"run airlock-envoy-ca rotate"* ]] && [[ "$s" == *BROKEN* ]] \
+  && [ -z "$(find "$D" -name '.new.*')" ] && [ "$(shm_dirs)" = "$before" ] \
+  && ok "a rename failing mid-install: says the set may be mixed, no .new file or key left" || fail "failed install (rc $rc): $out / $s"
+cp -a "$work/set1/." "$D/"
 python3 -I -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$work/admin.sock"
 out="$(ca status 2>&1)"; c="$(ca check 2>&1)"; rc=$?
 [[ "$out" == *"UNKNOWN: the admin socket"* ]] && [ "$rc" = 1 ] && [[ "$c" == *"does not answer"* ]] \

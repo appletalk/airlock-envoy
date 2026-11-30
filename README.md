@@ -535,8 +535,8 @@ a failed apply ("Applied: NO").
 
 Decrypting the Anthropic tunnel (to see and check its requests) needs certificates the boxes
 trust for those hosts. `airlock-envoy-ca` makes them: a new CA that may vouch only for the
-built-in `anthropic` host names (a name constraint: not the names under them, no IP address;
-probes prove it before anything is installed), one certificate per host, and the CA key, kept
+built-in `anthropic` host names (a name constraint: not the names under them, no IP address, no
+URI or email name; probes prove it before anything is installed), one certificate per host, and the CA key, kept
 in memory only, destroyed before the install. Nothing can sign with it afterwards; a new set is
 a new run.
 

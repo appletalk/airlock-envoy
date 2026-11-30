@@ -1,7 +1,7 @@
 #!/bin/bash
 # airlock-envoy-ca: the throwaway CA for intercepting a CONNECT tunnel's TLS (the built-in
 # anthropic hosts). Each run makes a new CA, name-constrained to exactly those names (not the
-# names under them, no IP address), proves the constraint with probes, signs one leaf
+# names under them, no IP address, URI or email name), proves it with probes, signs one leaf
 # certificate per host, and destroys the CA key before anything is installed: no key exists
 # afterwards that could sign another certificate. The leaves (certificate and key) go to
 # Envoy's root-only store, the CA certificate beside them for the boxes to trust. A new run
@@ -41,7 +41,10 @@ now() { date +%s; }
 need_root() { [ "$(id -u)" = 0 ] || die "run as root"; }
 own() { chown root:airlock-envoy "$@"; }   # Envoy's group reads the leaves
 # The CA key's directory: in memory (/dev/shm, a tmpfs), never on a disk where rm leaves it.
-tmpdir() { [ -d /dev/shm ] || die "no /dev/shm: the CA key is never written to a disk"; mktemp -d -p /dev/shm; }
+tmpdir() {
+  [ "$(stat -f -c %T /dev/shm 2>/dev/null)" = tmpfs ] || die "/dev/shm is not a tmpfs: the CA key is never written to a disk"
+  mktemp -d -p /dev/shm
+}
 LOCK=/run/airlock-envoy-ca.lock   # one mint or rotate at a time
 
 # --- reading a set -------------------------------------------------------------------------
@@ -53,7 +56,10 @@ leaf_key_pub() {  # the public half of <host>.yaml's key; the key itself only pa
   sed -n 's/^    private_key: { inline_string: "\(.*\)" }$/\1/p' "$DIR/$1.yaml" | sed 's/\\n/\n/g' \
     | openssl pkey -pubout 2>/dev/null
 }
-end_epoch() { date -d "$(openssl x509 -noout -enddate | cut -d= -f2-)" +%s; }   # stdin: a certificate
+end_epoch() {  # stdin: a certificate (an empty date would read as today's midnight: refused)
+  local d; d="$(openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2-)"
+  [ -n "$d" ] && date -d "$d" +%s
+}
 serial_of() { openssl x509 -noout -serial | cut -d= -f2 | tr 'A-F' 'a-f' | sed 's/^0*//'; }
 fingerprint() { openssl x509 -noout -fingerprint -sha256 -in "$1" | cut -d= -f2; }
 days_left() { echo $(( ($1 - $(now)) / 86400 )); }   # whole days left (0 in the last day, and just after)
@@ -70,12 +76,10 @@ envoy_certs() {
 #   envoy <host> serves|other|absent|unreachable | stray <file>
 inspect() {
   local h f b pem end out certs
-  [ -e "$DIR/ca.crt" ] || compgen -G "$DIR/*.yaml" >/dev/null || { echo none; return; }
-  if [ -f "$DIR/ca.crt" ] && end="$(end_epoch < "$DIR/ca.crt" 2>/dev/null)"; then
-    echo "ca $(fingerprint "$DIR/ca.crt") $end"
-  else
-    echo "ca missing"
-  fi
+  [ -e "$DIR/ca.crt" ] || compgen -G "$DIR/*.yaml" >/dev/null || compgen -G "$DIR/.new.*" >/dev/null || { echo none; return; }
+  if [ ! -f "$DIR/ca.crt" ]; then echo "ca missing"
+  elif end="$(end_epoch < "$DIR/ca.crt" 2>/dev/null)"; then echo "ca $(fingerprint "$DIR/ca.crt") $end"
+  else echo "ca unreadable"; fi
   certs="$(envoy_certs)"
   for h in "${HOSTS[@]}"; do
     f="$DIR/$h.yaml"
@@ -83,10 +87,12 @@ inspect() {
     pem="$(leaf_pem "$h")"
     if [ -z "$pem" ] || ! end="$(end_epoch <<< "$pem" 2>/dev/null)"; then echo "leaf $h bad unreadable"; continue; fi
     # Dates are status's and check's to judge (an expired set is expired, not broken).
-    if [ ! -f "$DIR/ca.crt" ] || ! out="$(openssl verify -x509_strict -no_check_time -purpose sslserver -verify_hostname "$h" \
+    if [ ! -f "$DIR/ca.crt" ] || ! out="$(openssl verify -x509_strict -no_check_time -purpose sslserver \
            -CAfile "$DIR/ca.crt" /dev/stdin <<< "$pem" 2>&1)"; then
       echo "leaf $h bad not-issued-by-ca.crt"; continue
     fi
+    openssl verify -x509_strict -no_check_time -purpose sslserver -verify_hostname "$h" -CAfile "$DIR/ca.crt" \
+      /dev/stdin <<< "$pem" >/dev/null 2>&1 || { echo "leaf $h bad not-for-$h"; continue; }
     [ "$(openssl x509 -noout -pubkey <<< "$pem")" = "$(leaf_key_pub "$h")" ] || { echo "leaf $h bad key-mismatch"; continue; }
     local serial; serial="$(serial_of <<< "$pem")"
     echo "leaf $h ok $end $serial"
@@ -112,7 +118,7 @@ cmd_status() {
   while read -r kind a b c d _; do
     case "$kind" in
       none) echo "no interception CA minted ($DIR): sudo airlock-envoy-ca mint"; return 0 ;;
-      ca) if [ "$a" = missing ]; then echo "CA        missing ($DIR/ca.crt)"; broken=1
+      ca) if [ "$a" = missing ] || [ "$a" = unreadable ]; then echo "CA        $a ($DIR/ca.crt)"; broken=1
           else printf 'CA        sha256 %s\n          not after %s (%s days)\n' "$a" "$(date -u -d "@$b" '+%Y-%m-%d %H:%M:%S UTC')" "$(days_left "$b")"
                soonest=$b; fi ;;
       leaf) if [ "$b" = ok ]; then
@@ -138,7 +144,7 @@ cmd_check() {
   while read -r kind a b c _; do
     case "$kind" in
       none) say 6 "no interception CA minted: nothing to check"; return 0 ;;
-      ca) if [ "$a" = missing ]; then problems+=("ca.crt missing"); else soonest=$b; fi ;;
+      ca) if [ "$a" = missing ] || [ "$a" = unreadable ]; then problems+=("ca.crt $a"); else soonest=$b; fi ;;
       leaf) if [ "$b" = ok ]; then { [ -n "$soonest" ] && [ "$soonest" -le "$c" ]; } || soonest=$c
             else problems+=("leaf $a: $c"); fi ;;
       envoy) [ "$b" != other ] || other+=("$a"); [ "$b" != unreachable ] || unreachable=1 ;;
@@ -165,7 +171,10 @@ cmd_check() {
   return "$rc"
 }
 # A line with its journal priority when stdout is the journal (systemd's SyslogLevelPrefix).
-say() { if [ -n "${JOURNAL_STREAM:-}" ]; then printf '<%s>%s\n' "$1" "$2"; else printf '%s\n' "$2"; fi; }
+# (JOURNAL_STREAM is the journal stream's device:inode; it is inherited, so compare it with stdout.)
+JOURNAL_OUT=0
+[ -z "${JOURNAL_STREAM:-}" ] || [ "$(stat -L -c '%d:%i' "/proc/$$/fd/1" 2>/dev/null)" != "$JOURNAL_STREAM" ] || JOURNAL_OUT=1
+say() { if [ "$JOURNAL_OUT" = 1 ]; then printf '<%s>%s\n' "$1" "$2"; else printf '%s\n' "$2"; fi; }
 
 # --- minting -------------------------------------------------------------------------------
 # A step's commands are written once, as "$X <command...>": with X=show they are printed (the
@@ -185,19 +194,20 @@ ask_enter() {
   local a
   [ "$dry" = 0 ] || return 0
   printf '%s' "  Enter to continue, anything else stops: " >&3
-  IFS= read -r -u 3 a || stop "no answer (end of input)"
+  IFS= read -r -u 3 a || { [ $? -le 128 ] || stop interrupted; stop "no answer (end of input)"; }
   [ -z "$a" ] || stop "stopped"
 }
 ask_word() {
   local a
   [ "$dry" = 0 ] || return 0
   printf '%s' "  Type \"$1\" to do this, anything else stops: " >&3
-  IFS= read -r -u 3 a || stop "no answer (end of input)"
+  IFS= read -r -u 3 a || { [ $? -le 128 ] || stop interrupted; stop "no answer (end of input)"; }
   [ "$a" = "$1" ] || stop "stopped (\"$a\" is not \"$1\")"
 }
 stop() {
   echo
   if [ "$installing" = 1 ]; then
+    installing=0   # said here; the exit trap needn't say it again
     echo "$1 during the install: the set may be part old, part new (airlock-envoy-ca status shows it); run airlock-envoy-ca rotate." >&2
   else
     echo "$1 before step $stepno: nothing was installed$([ "$op" = rotate ] && echo "; the installed set is unchanged")." >&2
@@ -206,6 +216,10 @@ stop() {
   exit 1
 }
 stepno=0 installing=0
+# A run that fails between the first rename and the last (an error, not a signal: stop says that).
+fail_install() {
+  echo "airlock-envoy-ca: the install failed partway: the set may be part old, part new (airlock-envoy-ca status shows it); run airlock-envoy-ca rotate." >&2
+}
 step() {  # step <title> <why...>: a header, then the lines that explain it
   stepno=$((stepno + 1))
   printf '\nStep %s: %s\n' "$stepno" "$1"; shift
@@ -234,16 +248,24 @@ cmd_mint() {
     if [ "$op" = rotate ] && [ "$state" = none ]; then die "no set installed yet ($DIR): airlock-envoy-ca mint"; fi
     tmp="$(tmpdir)"
     # shellcheck disable=SC2064  # the path now
-    trap "rm -rf '$tmp'; rm -f '$DIR'/.new.*" EXIT
+    trap "rc=\$?; rm -rf '$tmp'; rm -f '$DIR'/.new.*; [ \$rc = 0 ] || [ \"\$installing\" != 1 ] || fail_install" EXIT
     trap 'stop interrupted' INT TERM HUP
   else
     tmp="<tmp>"
+    if [ -r "$DIR" ] && [ -x "$DIR" ]; then
+      local state; state="$(inspect)"; state=${state%%$'\n'*}
+      if [ "$op" = mint ] && [ "$state" != none ]; then echo "Note: a set is installed already; a real mint would refuse (rotate replaces it)."; echo; fi
+      if [ "$op" = rotate ] && [ "$state" = none ]; then echo "Note: no set is installed; a real rotate would refuse (mint makes the first)."; echo; fi
+    fi
   fi
   local stamp; stamp="$(date -u +%Y%m%dT%H%M%SZ)"
   # Each host exactly: permitted covers the name and every name under it, so the names under it
   # are excluded again (".<host>": subdomains only).
   local constraints="" alt="" probes=""
+  # URI and email names, which constraints otherwise leave open, may only be under .invalid
+  # (RFC 2606: never a real name). otherName forms other than email can't be constrained here.
   for h in "${HOSTS[@]}"; do constraints+=",permitted;DNS:$h,excluded;DNS:.$h"; done
+  constraints+=",permitted;URI:.invalid,permitted;email:.invalid"
   cat <<INTRO
 airlock-envoy-ca $op$([ "$dry" = 1 ] && echo " (dry run: nothing runs, nothing changes)")
 
@@ -300,15 +322,17 @@ INTRO
   # Step 3: prove the set, and that the constraint holds, with the real CA key still there.
   # Three probes with the leaves' extensions, so the name is the only thing that can fail them:
   # a name outside, a name under a host, an IP address. Each must fail for its name.
-  local -A probe=([outside]="DNS:probe.invalid" [under]="DNS:probe.${HOSTS[0]}" [ip]="IP:127.0.0.1")
-  for p in outside under ip; do probes+="$(ext_section "$p" "${probe[$p]}")"$'\n'; done
+  local -A probe=([outside]="DNS:probe.invalid" [under]="DNS:probe.${HOSTS[0]}" [ip]="IP:127.0.0.1"
+                  [uri]="URI:https://probe.example/" [email]="email:probe@probe.example")
+  local kinds=(outside under ip uri email)
+  for p in "${kinds[@]}"; do probes+="$(ext_section "$p" "${probe[$p]}")"$'\n'; done
   check_cmds() {
     for h in "${HOSTS[@]}"; do
       $X openssl verify -x509_strict -purpose sslserver -verify_hostname "$h" -CAfile "$tmp/ca.crt" "$tmp/$h.crt" || return
       $X openssl x509 -noout -pubkey -in "$tmp/$h.crt" || return
       $X openssl pkey -pubout -in "$tmp/$h.key" || return
     done
-    for p in outside under ip; do
+    for p in "${kinds[@]}"; do
       $X openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -sha256 -nodes -keyout "$tmp/probe-$p.key" \
         -out "$tmp/probe-$p.csr" -subj "/CN=probe" || return
       $X openssl x509 -req -sha256 -in "$tmp/probe-$p.csr" -CA "$tmp/ca.crt" -CAkey "$tmp/ca.key" -days 1 \
@@ -318,13 +342,14 @@ INTRO
   step "check the set (no pause: signs only throwaway probes)" \
     "Each certificate verifies against the new CA for its host name (strict mode, as Python" \
     "3.13+ does) and its key matches it (the two public keys printed are the same). Then the CA" \
-    "signs three probes, alike but for the name, and each must fail verification with a" \
-    "name-constraint violation: ${probe[outside]}, ${probe[under]}, ${probe[ip]}. So the CA" \
+    "signs five probes, alike but for the name, and each must fail verification with a" \
+    "name-constraint violation (and nothing else): ${probe[outside]}, ${probe[under]}," \
+    "${probe[ip]}, ${probe[uri]}, ${probe[email]}. So the CA" \
     "cannot vouch for anything else, even while its key exists. The probes go with the key." \
     "$tmp/probe.ext holds:"
   while IFS= read -r l; do printf '      %s\n' "$l"; done <<< "${probes%$'\n'}"
   X=show check_cmds
-  for p in outside under ip; do show openssl verify -x509_strict -CAfile "$tmp/ca.crt" "$tmp/probe-$p.crt"; done
+  for p in "${kinds[@]}"; do show openssl verify -x509_strict -CAfile "$tmp/ca.crt" "$tmp/probe-$p.crt"; done
   if [ "$dry" = 0 ]; then
     printf '%s' "$probes" > "$tmp/probe.ext"
     for h in "${HOSTS[@]}"; do
@@ -334,7 +359,7 @@ INTRO
         || die "the new key for $h does not match its certificate"
     done
     local v errs
-    for p in outside under ip; do
+    for p in "${kinds[@]}"; do
       { openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -sha256 -nodes -keyout "$tmp/probe-$p.key" \
           -out "$tmp/probe-$p.csr" -subj "/CN=probe" \
         && openssl x509 -req -sha256 -in "$tmp/probe-$p.csr" -CA "$tmp/ca.crt" -CAkey "$tmp/ca.key" -days 1 \
@@ -349,14 +374,15 @@ INTRO
       [[ "$errs" =~ ^(4[78]\ )+$ ]] \
         || die "the probe for ${probe[$p]} failed for another reason than its name, so it proves nothing: $(head -2 <<< "$v" | tr '\n' ' ')"
     done
-    echo "  ok: ${#HOSTS[@]} certificates verify; the probes for ${probe[outside]}, ${probe[under]} and ${probe[ip]} fail on the name constraint"
+    echo "  ok: ${#HOSTS[@]} certificates verify; the ${#kinds[@]} probes ($(for p in "${kinds[@]}"; do printf '%s ' "${probe[$p]}"; done | sed 's/ $//')) fail on the name constraint"
   fi
 
   # Step 4: the CA key goes, before anything is installed.
   step "destroy the CA key (no pause)" \
     "From here on nothing can sign a certificate with this CA. A stop or failure before this" \
     "point destroys it as well (the temporary directory is removed on exit)."
-  show rm -f "$tmp/ca.key" "$tmp/probe-outside.key" "$tmp/probe-under.key" "$tmp/probe-ip.key"
+  local keys=("$tmp/ca.key"); for p in "${kinds[@]}"; do keys+=("$tmp/probe-$p.key"); done
+  show rm -f "${keys[@]}"
   if [ "$dry" = 0 ]; then
     rm -f "$tmp/ca.key" "$tmp"/probe-*.key
     [ ! -e "$tmp/ca.key" ] || die "could not remove $tmp/ca.key"
