@@ -1,6 +1,7 @@
 #!/bin/bash
 # airlock-envoy-apply's site file parser: what it refuses, and what a valid file expands to.
 # Runs as any user, without Envoy (--list). Exits non-zero if any case fails.
+# shellcheck disable=SC2015  # "A && ok || fail": ok always succeeds
 set -u
 cd "$(dirname "$0")/.." || exit
 apply=install/airlock-envoy-apply
@@ -1202,6 +1203,94 @@ if envoy="$(command -v envoy)"; then
   else echo "FAIL rendered web configs do not validate"; fails=$((fails+1)); fi
 else
   echo "skip rendered config validation: no envoy on PATH"
+fi
+# ---- intercept ------------------------------------------------------------------------------------
+I='a @anthropic\nclient a t\n'
+refuses "intercept: unknown listener"     "intercept for 'z', which is not a listener" "${I}intercept z anthropic on\n"
+refuses "intercept: a definition only"    "has no client (no socket)"   'd @anthropic\na @d\nclient a t\nintercept d anthropic on\n'
+refuses "intercept: no anthropic hosts"   "doesn't reach api.anthropic.com:443" 'a example.com:443\nclient a t\nintercept a anthropic on\n'
+refuses "intercept: one host only"        "doesn't reach platform.claude.com:443" 'a api.anthropic.com:443\nclient a t\nintercept a anthropic on\n'
+refuses "intercept: another group"        "only the built-in anthropic hosts" "${I}intercept a github on\n"
+refuses "intercept: no mode"              "want: intercept"             "${I}intercept a anthropic\n"
+refuses "intercept: bad mode"             "want prepare or on"          "${I}intercept a anthropic off\n"
+refuses "intercept: twice"                "has an intercept line already" "${I}intercept a anthropic prepare\nintercept a anthropic on\n"
+refuses "intercept: unknown family"       "unknown word 'tools'"        "${I}intercept a anthropic on tools log\n"
+refuses "intercept: bad lever"            "paths wants off, log or enforce" "${I}intercept a anthropic on paths both\n"
+refuses "intercept: a family twice"       "content given twice"         "${I}intercept a anthropic on content log content off\n"
+refuses "intercept: a family with no lever" "paths wants off, log or enforce" "${I}intercept a anthropic on paths\n"
+refuses "intercept: built-in listener"    "listener anthropic has no client"   "${I}intercept anthropic anthropic on\n"
+
+# prepare changes nothing in Envoy's config (it only publishes the CA); on, only that listener's.
+base='a @anthropic metrics.example.net:443\nb @anthropic\nclient a t\nclient b u\n'
+printf '%b' "$base" > "$work/site-none"
+printf '%b' "${base}intercept a anthropic prepare\n" > "$work/site-prep"
+printf '%b' "${base}intercept a anthropic on\n" > "$work/site-on"
+printf '%b' "${base}intercept a anthropic on paths enforce content log\nintercept b anthropic on paths off content off\n" > "$work/site-two"
+none="$("$apply" --render "$work/site-none")"; prep="$("$apply" --render "$work/site-prep")"; on="$("$apply" --render "$work/site-on")"
+[ -n "$none" ] && [ "$none" = "$prep" ] && echo "ok   intercept prepare: Envoy's config exactly as with no line" \
+  || { echo "FAIL intercept prepare changed the config"; fails=$((fails+1)); }
+if grep -q 'route: { cluster: "icept-a-api.anthropic.com", timeout: 0s' <<< "$on" \
+   && grep -q 'route: { cluster: "icept-a-platform.claude.com", timeout: 0s' <<< "$on" \
+   && ! grep -q 'icept-b-' <<< "$on" \
+   && [ "$(grep -c 'route: { cluster: "sni-api.anthropic.com"' <<< "$on")" = 1 ] \
+   && grep -q 'route: { cluster: "sni-metrics.example.net"' <<< "$on"; then
+  echo "ok   intercept on: listener a's anthropic CONNECTs into its own intercepting listeners; b and a's other host keep the tunnel"
+else echo "FAIL intercept on: routes"; fails=$((fails+1)); fi
+if grep -q 'tls_params: { tls_minimum_protocol_version: TLSv1_3, tls_maximum_protocol_version: TLSv1_3, ecdh_curves: \[X25519MLKEM768\] }' <<< "$on" \
+   && grep -q 'tls_params: { tls_minimum_protocol_version: TLSv1_3, ecdh_curves: \[X25519MLKEM768, X25519\] }' <<< "$on" \
+   && grep -q 'use_downstream_protocol_config: { http_protocol_options: {}, http2_protocol_options: {} }' <<< "$on" \
+   && grep -q 'match_typed_subject_alt_names: \[{ san_type: DNS, matcher: { exact: "api.anthropic.com" } }\]' <<< "$on" \
+   && grep -q 'sds_config: { path_config_source: { path: "/etc/airlock-envoy/intercept/api.anthropic.com.yaml", watched_directory: { path: "/etc/airlock-envoy/intercept" } } }' <<< "$on" \
+   && [ "$(grep -c 'advertise_accept_encoding: false' <<< "$on")" = 2 ] \
+   && grep -q 'match: { prefix: "/v1/oauth/" }' <<< "$on" && grep -q 'name: no-upgrade' <<< "$on" \
+   && grep -q 'status: 421' <<< "$on"; then
+  echo "ok   intercept on: TLS 1.3 both legs (upstream X25519MLKEM768 only, name verified), the client's protocol, SDS certificates, decompressors that leave the request alone, OAuth only on platform, no upgrades, Host pinned"
+else echo "FAIL intercept on: the rendered parts"; fails=$((fails+1)); fi
+two="$("$apply" --render "$work/site-two")"
+if grep -q 'anthropic-intercept: { host: "api.anthropic.com", paths: "enforce", content: "log", usage: "yes" }' <<< "$two" \
+   && grep -q 'anthropic-intercept: { host: "platform.claude.com", paths: "enforce", content: "off", usage: "no" }' <<< "$two" \
+   && grep -q 'anthropic-intercept: { host: "api.anthropic.com", paths: "off", content: "off", usage: "yes" }' <<< "$two" \
+   && [ "$(grep -c 'name: anthropic-intercept$' <<< "$two")" = 1 ] && [ "$(grep -c 'http_filters: \*icept_filters' <<< "$two")" = 3 ] \
+   && grep -q 'user: "u"' <<< "$two" && grep -q 'listener: "b"' <<< "$two"; then
+  echo "ok   intercept: each listener's levers in its routes (platform's body never read), the check inlined once, each listener's own user in its lines"
+else echo "FAIL intercept: per-listener levers"; fails=$((fails+1)); fi
+grep -q 'anthropic-intercept: { host: "api.anthropic.com", paths: "log", content: "enforce", usage: "yes" }' <<< "$on" \
+  && echo "ok   intercept: defaults paths log, content enforce" || { echo "FAIL intercept defaults"; fails=$((fails+1)); }
+if [ "$uid" -ge 1000 ]; then
+  printf 'a @anthropic\nclient a %s\nintercept a anthropic prepare\n' "$me" > "$work/site"
+  want="[Socket]
+ExecStartPost=-/usr/bin/install -m 0644 -o root -g root /etc/airlock-envoy/clients/a.ca.crt /run/airlock-envoy/$me/a.ca.crt
+ExecStopPost=/usr/bin/rm -f /run/airlock-envoy/$me/a.ca.crt"
+  ( set -e; # shellcheck disable=SC1090  # the functions out of apply
+    source <(sed -n '/^ca_dropin_path()/p; /^render_ca_dropin()/,/^}/p; /^socket_dropin_path()/p' "$apply")
+    # shellcheck disable=SC2034  # read by the functions sourced above
+    SOCK_DIR=/run/airlock-envoy CLIENTS_ETC=/etc/airlock-envoy/clients
+    # shellcheck disable=SC2034
+    declare -A CLIENT=([a]=$me)
+    [ "$(render_ca_dropin a | grep -v '^#')" = "$want" ] && [ "$(ca_dropin_path a)" = /etc/systemd/system/airlock-envoy-proxy@a.socket.d/ca.conf ] ) \
+    && echo "ok   the CA drop-in: its own file beside client.conf, copied in at start, gone at stop" \
+    || { echo "FAIL the CA drop-in"; fails=$((fails+1)); }
+fi
+# Every combination of the levers validates, against a set of certificates made here.
+if envoy="$(command -v envoy)" && command -v openssl >/dev/null; then
+  mkdir -p "$work/icept"
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$work/icept/k" -out "$work/icept/c" -days 2 -subj /CN=t 2>/dev/null
+  for h in api.anthropic.com platform.claude.com; do
+    { printf 'resources:\n- "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.Secret\n  name: "intercept-%s"\n  tls_certificate:\n' "$h"
+      printf '    certificate_chain: { inline_string: "%s" }\n' "$(awk '{ printf "%s\\n", $0 }' "$work/icept/c")"
+      printf '    private_key: { inline_string: "%s" }\n' "$(awk '{ printf "%s\\n", $0 }' "$work/icept/k")"; } > "$work/icept/$h.yaml"
+  done
+  bad=""
+  for p in off log enforce; do for c in off log enforce; do for j in off on; do
+    printf '%b' "log-journal $j\n${base}intercept a anthropic on paths $p content $c\nintercept b anthropic on\n" > "$work/site"
+    "$apply" --render "$work/site" | sed -e 's#path: /var/log/airlock-envoy/access.jsonl#path: /dev/null#' \
+      -e "s#/etc/airlock-envoy/intercept#$work/icept#g" > "$work/validate.yaml"
+    "$envoy" --mode validate -c "$work/validate.yaml" >/dev/null 2>&1 || bad="$bad paths=$p,content=$c,journal=$j"
+  done; done; done
+  [ -z "$bad" ] && echo "ok   intercept: every combination of paths, content and log-journal validates" \
+    || { echo "FAIL intercept: does not validate:$bad"; fails=$((fails+1)); }
+else
+  echo "skip intercept validation: no envoy or openssl"
 fi
 echo "failures: $fails"
 exit "$fails"
