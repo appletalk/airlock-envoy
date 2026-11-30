@@ -211,26 +211,37 @@ state_msg() {
   case "$installing" in
     2) echo "$1 after the install: the new set is in place (airlock-envoy-ca status shows it)." ;;
     1) if [ -e "$DIR/ca.crt" ] || compgen -G "$DIR/*.yaml" >/dev/null; then
-         echo "$1 during the install: the set may be part old, part new (airlock-envoy-ca status shows it); run airlock-envoy-ca rotate."
+         if [ "$op" = rotate ]; then
+           echo "$1 during the install: the set may be part old, part new (airlock-envoy-ca status shows it); run airlock-envoy-ca rotate."
+         else
+           echo "$1 during the install: the first set is incomplete (airlock-envoy-ca status shows it); run airlock-envoy-ca rotate."
+         fi
        else
          echo "$1 during the install, before anything was in place: nothing was installed; run airlock-envoy-ca mint again."
        fi ;;
-    *) echo "$1 at step $stepno: nothing was installed$([ "$op" = rotate ] && echo "; the installed set is unchanged")." ;;
+    *) echo "$1 $([ "$stepno" = 0 ] && echo "before step 1" || echo "at step $stepno"): nothing was installed$([ "$op" = rotate ] && echo "; the installed set is unchanged")." ;;
   esac
 }
 # Messages go to the stderr saved when the run began (fd 4): a signal can land while a command's
 # stderr is redirected to a file the exit trap deletes.
+# Once a run is ending, further signals wait: a second Ctrl+C must not cut the clean-up short.
+# (An array: a trap can run inside "IFS= read", where a string would not split.)
+QUIET=(INT TERM HUP PIPE QUIT)
 stop() {
+  trap '' "${QUIET[@]}"
   { echo; state_msg "$1"; echo "The new CA key (if one was made) is destroyed on exit."; } >&4 2>/dev/null || true
   said=1
   exit 1
 }
-ended() {  # the exit trap: the key goes, leftovers go, and a failure nobody explained is explained
+ended() {  # the exit trap: the key goes, leftovers go, and an end nobody explained is explained
   local rc=$?
+  trap '' "${QUIET[@]}"
   rm -rf "$tmp"; rm -f "$DIR"/.new.*
-  [ "$rc" = 0 ] || [ "$said" = 1 ] || state_msg "airlock-envoy-ca: failed" >&4 2>/dev/null || true
+  # Not finished and not said: an error, or a signal with no trap of its own (exit status 0 here).
+  [ "$finished" = 1 ] || [ "$said" = 1 ] || state_msg "airlock-envoy-ca: failed" >&4 2>/dev/null || true
+  [ "$rc" != 0 ] || [ "$finished" = 1 ] || exit 1
 }
-stepno=0 installing=0 said=0
+stepno=0 installing=0 said=0 finished=0
 step() {  # step <title> <why...>: a header, then the lines that explain it
   stepno=$((stepno + 1))
   printf '\nStep %s: %s\n' "$stepno" "$1"; shift
@@ -260,7 +271,7 @@ cmd_mint() {
     if [ "$op" = rotate ] && [ "$state" = none ]; then die "no set installed yet ($DIR): airlock-envoy-ca mint"; fi
     tmp="$(tmpdir)"
     trap ended EXIT
-    trap 'stop interrupted' INT TERM HUP
+    trap 'stop interrupted' "${QUIET[@]}"
   else
     tmp="<tmp>"
     if [ -r "$DIR" ] && [ -x "$DIR" ]; then
@@ -436,6 +447,7 @@ INTRO
   echo "The CA key is destroyed. airlock-envoy-ca status shows the set; the daily check warns"
   echo "$WARN_DAYS and $CRIT_DAYS days before it expires."
   [ "$op" != rotate ] || echo "Next: restart the boxes of every intercepting listener (they still trust the old CA)."
+  finished=1
 }
 # The leaves first, the CA last: a run killed between the renames leaves a set status calls
 # broken (a leaf not issued by ca.crt), never a CA without its leaves looking whole.

@@ -79,7 +79,8 @@ done
 answer 'mint\n\n\n'
 out="$(ca mint 2>&1)"; rc=$?
 [ "$rc" = 0 ] && [[ "$out" == *"Installed: CA sha256 "* ]] && [[ "$out" == *"the 5 probes (DNS:probe.invalid DNS:probe.api.anthropic.com IP:127.0.0.1 URI:https://probe.example/ email:probe@probe.example) fail on the name constraint"* ]] \
-  && ok "mint answered mint, Enter, Enter: installed" || fail "mint (rc $rc): $out"
+  && [ "$(states "$out")" = 0 ] && [[ "$out" != *"failed"* ]] \
+  && ok "mint answered mint, Enter, Enter: installed, no state line" || fail "mint (rc $rc): $out"
 [ "$(shm_dirs)" = "$before" ] && ok "no temporary directory left" || fail "temporary directories left: $(shm_dirs)"
 ! grep -qE '^(ca|probe-[a-z]+)\.key$' "$work/at-install" && grep -q '^ca.crt$' "$work/at-install" && grep -q '^api.anthropic.com.key$' "$work/at-install" \
   && [ -z "$(awk '$1 != 600 && $1 != 700' "$work/at-install.modes")" ] \
@@ -243,6 +244,42 @@ out="$(cat "$work/slow.out")"
 grep -q 'SLOW_RUN' "$work/ca-slow" && [ "$rc" != 0 ] && [[ "$out" == *"interrupted at step 1: nothing was installed; the installed set is unchanged"* ]] \
   && [ "$(states "$out")" = 1 ] && [ "$(shm_dirs)" = "$before" ] \
   && ok "SIGTERM while a step's command runs (its stderr to a file): the message still reaches the user" || fail "signal mid-command (rc $rc): $out"
+
+# A failure before the install; a second signal during the clean-up; a closed pipe; a signal
+# with no trap of its own. Each: one state line, nonzero, no key left.
+sed -e 's#^run() { "$@"; }#run() { [ -z "${FAIL_RUN:-}" ] || return 1; "$@"; }#' \
+    -e 's#^  rm -rf "$tmp"; rm -f "$DIR"/.new.\*$#  [ -z "${SLOW_END:-}" ] || sleep 2; &#' "$work/ca" > "$work/ca-ends"
+[ "$(grep -c 'FAIL_RUN\|SLOW_END' "$work/ca-ends")" = 2 ] && ok "the exit-path test copy took its hooks" || fail "the exit-path hooks didn't take"
+answer 'mint\n'; out="$(FAIL_RUN=1 bash "$work/ca-ends" rotate 2>&1)"; rc=$?
+[ "$rc" != 0 ] && [[ "$out" == *"making the CA failed"* ]] && [[ "$out" == *"failed at step 1: nothing was installed; the installed set is unchanged"* ]] \
+  && [ "$(states "$out")" = 1 ] && [ "$(shm_dirs)" = "$before" ] \
+  && ok "an error before the install: its reason and one state line" || fail "error before install (rc $rc): $out"
+at_prompt() {  # at_prompt <out file> <env...>: start a run waiting at its first prompt; sets pid
+  rm -f "$work/answers"; mkfifo "$work/answers"; exec 7<> "$work/answers"
+  : > "$1"; local f=$1; shift
+  env "$@" bash "$work/ca-ends" rotate > "$f" 2>&1 & pid=$!
+  for _ in $(seq 100); do grep -q 'Type "mint"' "$f" && break; sleep 0.05; done
+}
+at_prompt "$work/twice.out" SLOW_END=1
+kill -TERM "$pid"; sleep 1; kill -TERM "$pid" 2>/dev/null; wait "$pid"; rc=$?
+exec 7>&-; rm -f "$work/answers"; out="$(cat "$work/twice.out")"
+[ "$rc" != 0 ] && [ "$(states "$out")" = 1 ] && [ "$(shm_dirs)" = "$before" ] \
+  && ok "a second SIGTERM during the clean-up: one state line, the key still removed" || fail "second signal (rc $rc): $out / $(shm_dirs)"
+answer 'mint\n'; FAIL_RUN=1 SLOW_END=1 bash "$work/ca-ends" rotate > "$work/slowend.out" 2>&1 & pid=$!
+for _ in $(seq 100); do grep -q 'making the CA failed' "$work/slowend.out" && break; sleep 0.05; done
+sleep 0.5; kill -TERM "$pid" 2>/dev/null; wait "$pid"; rc=$?; out="$(cat "$work/slowend.out")"
+[ "$rc" != 0 ] && [ "$(states "$out")" = 1 ] && [ "$(shm_dirs)" = "$before" ] \
+  && ok "a SIGTERM during the clean-up after an error: one state line, the temporary directory still removed" || fail "signal in clean-up (rc $rc): $out / $(shm_dirs)"
+at_prompt "$work/usr1.out"
+kill -USR1 "$pid"; wait "$pid"; rc=$?
+exec 7>&-; rm -f "$work/answers"; out="$(cat "$work/usr1.out")"
+[ "$rc" != 0 ] && [[ "$out" == *"failed at step 1: nothing was installed"* ]] && [ "$(states "$out")" = 1 ] && [ "$(shm_dirs)" = "$before" ] \
+  && ok "a signal with no trap (USR1): one state line, no key left" || fail "USR1 (rc $rc): $out"
+answer 'mint\n\nrotate\n'; bash "$work/ca-ends" rotate 2> "$work/pipe.err" | head -c 1 > /dev/null; rc=${PIPESTATUS[0]}
+out="$(cat "$work/pipe.err")"
+[ "$rc" != 0 ] && [ "$(states "$out")" = 1 ] && [[ "$out" == *"interrupted at step"*"nothing was installed"* ]] && [ "$(shm_dirs)" = "$before" ] \
+  && [ "$(openssl x509 -noout -fingerprint -sha256 -in "$D/ca.crt")" = "$fp1" ] \
+  && ok "stdout a pipe closed early (SIGPIPE): one state line on stderr, unchanged, no key left" || fail "SIGPIPE (rc $rc): $out"
 
 # --- broken sets ------------------------------------------------------------------------------
 cp -a "$work/set1/." "$D/"
