@@ -100,13 +100,23 @@ Site-wide lines, not listeners. They say what `web` treats as internal, beyond t
 `off`). For a reader that should take Envoy's lines from the journal rather than from Envoy's
 own directory: [audit-log.md](audit-log.md#the-journal-copy).
 
+## `intercept`
+
+`intercept <listener> anthropic prepare|on [paths off|log|enforce] [content off|log|enforce]`
+decrypts that listener's tunnels to the built-in `anthropic` hosts and checks every request
+(certificates from `airlock-envoy-ca`). `prepare` only publishes the CA beside the listener's
+socket; `on` intercepts. The levers, the order for turning it on and off, the bounds and what
+it doesn't stop: the README's [Interception](../README.md#interception). With `on`, the
+listener may not also list another name under `anthropic.com`, `claude.com` or `claude.ai`
+(as `host:port` or `http://`), and its `web` profile refuses those names.
+
 ## Syntax
 
 - Lowercase names, explicit ports, no wildcards, URLs, IPv6 destinations or Windows line endings.
 - `#` starts a comment.
 - Listener names: `a-z`, `0-9` and `-`, starting with a letter, up to 32 characters.
-- Reserved: `admin` (Envoy's admin socket), `client`, `http`, `internal-name`, `internal-net`,
-  `log-journal`, and the built-in `anthropic`. `web` is a destination, not a listener name.
+- Reserved: `admin` (Envoy's admin socket), `client`, `http`, `intercept`, `internal-name`,
+  `internal-net`, `log-journal`, and the built-in `anthropic`. `web` is a destination, not a listener name.
 - A bad line stops the apply with its line number.
 
 ## What an apply does

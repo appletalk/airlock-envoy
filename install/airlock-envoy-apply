@@ -19,7 +19,7 @@
 #   airlock-envoy-apply --start          as root: lift it, apply, and start everything
 #   airlock-envoy-apply --publish-ca     as root: copy the interception CA (airlock-envoy-ca) beside
 #                                        the socket of each listener with an intercept line, and
-#                                        nothing else (airlock-envoy-ca rotate runs it)
+#                                        nothing else (airlock-envoy-ca mint and rotate run it)
 #   airlock-envoy-apply --status         Envoy, the web Envoy, the kill switch and each box socket
 #                                        and its user (any user; as root also whether the site
 #                                        file is applied)
@@ -53,7 +53,7 @@
 # intercept <listener> anthropic prepare|on [paths off|log|enforce] [content off|log|enforce]
 #             decrypt that listener's tunnels to the anthropic hosts (airlock-envoy-ca makes the
 #             certificates): prepare publishes the CA beside its socket, on also reads and
-#             checks every request (see parse_intercept below)
+#             checks every request; paths and content: off, log or enforce (README: Interception)
 #
 # Two site-wide lines say what "internal" is, for web, beyond the built-in lists:
 #
@@ -874,6 +874,8 @@ listing() {
     done
     [ -z "${WEB[$l]:-}" ] || printf '%s web\n' "$l"
     [ -z "${CLIENT[$l]:-}" ] || printf '%s client %s\n' "$l" "${CLIENT[$l]}"
+    # The interception state too: a change to it is a change apply shows and asks about.
+    [ -z "${INTERCEPT[$l]:-}" ] || printf '%s intercept anthropic %s paths %s content %s\n' "$l" "${INTERCEPT[$l]}" "${IC_PATHS[$l]}" "${IC_CONTENT[$l]}"
   done
   [ "$LOG_JOURNAL" = off ] || echo "log-journal on"
   if any_web; then
@@ -2093,6 +2095,7 @@ EOF
               - name: no-upgrade
                 match: { prefix: "/", headers: [{ name: upgrade, present_match: true }] }
                 direct_response: { status: 400, body: { inline_string: "{\\"type\\":\\"error\\",\\"error\\":{\\"type\\":\\"invalid_request_error\\",\\"message\\":\\"airlock-envoy: upgrades are refused here\\"}}" } }
+                response_headers_to_add: [{ header: { key: content-type, value: application/json }, append_action: OVERWRITE_IF_EXISTS_OR_ADD }]
                 typed_per_filter_config: { anthropic-intercept: { "@type": type.googleapis.com/envoy.extensions.filters.http.lua.v3.LuaPerRoute, disabled: true } }
 EOF
       if [ "$h" = platform.claude.com ]; then
@@ -2105,6 +2108,7 @@ EOF
               - name: deny-path
                 match: { prefix: "/" }
                 direct_response: { status: 400, body: { inline_string: "{\\"type\\":\\"error\\",\\"error\\":{\\"type\\":\\"invalid_request_error\\",\\"message\\":\\"airlock-envoy: platform.claude.com is open for /v1/oauth/ only here\\"}}" } }
+                response_headers_to_add: [{ header: { key: content-type, value: application/json }, append_action: OVERWRITE_IF_EXISTS_OR_ADD }]
                 typed_per_filter_config: { anthropic-intercept: { "@type": type.googleapis.com/envoy.extensions.filters.http.lua.v3.LuaPerRoute, disabled: true } }
 EOF
       else
@@ -2848,6 +2852,21 @@ fi
 # Envoy's validate mode opens the access log, so the copy it checks logs to /dev/null; it is
 # otherwise the config that gets installed. As root it runs as the service account.
 render /dev/null > "$work/validate.yaml"
+# The interception certificates are root's to read (airlock-envoy-ca keeps them so): a check as
+# another user validates against stand-ins made here, of the same shape.
+if [ "$(id -u)" != 0 ] && icept_any; then
+  command -v openssl >/dev/null || die "checking an intercept line as a non-root user needs openssl (for stand-in certificates)"
+  mkdir -p "$work/icept"
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$work/icept/k" -out "$work/icept/c" -days 1 -subj /CN=stand-in 2>/dev/null \
+    || die "could not make stand-in certificates for the check"
+  for h in $ICEPT_HOSTS; do
+    { printf 'resources:\n- "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.Secret\n  name: "intercept-%s"\n  tls_certificate:\n' "$h"
+      printf '    certificate_chain: { inline_string: "%s" }\n' "$(awk '{ printf "%s\\n", $0 }' "$work/icept/c")"
+      printf '    private_key: { inline_string: "%s" }\n' "$(awk '{ printf "%s\\n", $0 }' "$work/icept/k")"; } > "$work/icept/$h.yaml"
+  done
+  sed -i "s#$INTERCEPT_DIR#$work/icept#g" "$work/validate.yaml"
+  echo "==> Interception checked against stand-in certificates (the real ones are root's to read)"
+fi
 run_as=()
 if [ "$(id -u)" = 0 ]; then
   if getent passwd airlock-envoy >/dev/null; then u=airlock-envoy; else u=nobody; fi

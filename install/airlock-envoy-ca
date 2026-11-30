@@ -466,7 +466,12 @@ INTRO
   if [ -x "$APPLY" ]; then
     "$APPLY" --publish-ca || echo "warning: publishing the CA failed (above): run sudo airlock-envoy-apply --publish-ca" >&2
   fi
-  [ "$op" != rotate ] || echo "Next: restart the boxes of every intercepting listener (they still trust the old CA)."
+  if [ "$op" = rotate ]; then
+    echo "Next: restart the boxes of every intercepting listener (they still trust the old CA)."
+  else
+    echo "Next, per listener: 'intercept <listener> anthropic prepare' in the site file and apply,"
+    echo "restart that user's boxes (they read the CA at start), then 'on' and apply (README: Interception)."
+  fi
   finished=1
 }
 # The leaves first, the CA last: a run killed between the renames leaves a set status calls

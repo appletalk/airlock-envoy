@@ -163,7 +163,7 @@ M.read_string = read_string   -- for the unit test
 -- The reach-out rule a type trips, or nil. Only its first 64 bytes past leading white space are
 -- looked at, lowered and trimmed: a few calls in C whatever its length, so a type value of any
 -- size or padding costs the same (a model-written tool input may hold a long "type"). The
--- names are prefixes; the exact ones (url, limited) and the *_tool_result exemption only apply
+-- names are prefixes; the exact ones (url, limited) and the results' exemption only apply
 -- to a value that short.
 function M.verdict_for_type(v, parent)
   local a = find(v, "%S")
@@ -171,7 +171,10 @@ function M.verdict_for_type(v, parent)
   local t = lower(sub(v, a, a + 63))
   t = sub(t, 1, #t - find(string.reverse(t), "%S") + 1)
   local whole = #v - a + 1 <= 64 and not find(v, "%S", a + 64)
-  if (find(t, "^web_search") or find(t, "^web_fetch")) and not (whole and find(t, "_tool_result$")) then return "server-web-tool" end
+  -- web_search and web_fetch tools (dated or not); their results and errors in the conversation
+  -- (web_search_tool_result, web_search_result, web_search_result_location, web_fetch_result,
+  -- *_error...) are not tools and pass
+  if (find(t, "^web_search") or find(t, "^web_fetch")) and not (whole and (find(t, "_result") or find(t, "_error"))) then return "server-web-tool" end
   if find(t, "^mcp") then return "mcp" end
   if find(t, "^agent_toolset") then return "agent-toolset" end
   if whole and t == "github_repository" then return "remote-resource" end

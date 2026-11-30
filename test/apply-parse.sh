@@ -1221,9 +1221,10 @@ refuses "intercept: a family with no lever" "paths wants off, log or enforce" "$
 refuses "intercept on: another Anthropic name too" "can't also reach console.anthropic.com:443" "a @anthropic console.anthropic.com:443\nclient a t\nintercept a anthropic on\n"
 refuses "intercept on: the host on another port" "can't also reach api.anthropic.com:8443" "a @anthropic api.anthropic.com:8443\nclient a t\nintercept a anthropic on\n"
 refuses "intercept on: claude.ai"          "can't also reach claude.ai:443" "a @anthropic claude.ai:443\nclient a t\nintercept a anthropic on\n"
-lists "intercept prepare: other Anthropic names still allowed" 'a api.anthropic.com:443\na platform.claude.com:443\na console.anthropic.com:443\na client t' 'a @anthropic console.anthropic.com:443\nclient a t\nintercept a anthropic prepare\n'
+lists "intercept prepare: other Anthropic names still allowed" 'a api.anthropic.com:443\na platform.claude.com:443\na console.anthropic.com:443\na client t\na intercept anthropic prepare paths log content enforce' 'a @anthropic console.anthropic.com:443\nclient a t\nintercept a anthropic prepare\n'
 refuses "intercept on: an http line to Anthropic" "can't also reach http://console.anthropic.com" "http console.anthropic.com rules any\na @anthropic http://console.anthropic.com\nclient a t\nintercept a anthropic on\n"
 refuses "intercept on: an http socket named claude.ai" "can't also reach http://claude.ai" "http claude.ai rules any socket /run/x.sock\na @anthropic http://claude.ai\nclient a t\nintercept a anthropic on\n"
+lists "intercept in --list (the change apply shows and asks about)" 'a api.anthropic.com:443\na platform.claude.com:443\na client t\na intercept anthropic on paths log content off' 'a @anthropic\nclient a t\nintercept a anthropic on content off\n'
 refuses "intercept: built-in listener"    "listener anthropic has no client"   "${I}intercept anthropic anthropic on\n"
 
 # prepare changes nothing in Envoy's config (it only publishes the CA); on, only that listener's.

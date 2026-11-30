@@ -31,7 +31,8 @@ for _, c in ipairs(refused) do
 end
 -- spelling games on the reach-out keys and types
 ok(why('{"model":"m","MCP_Servers":[{"name":"x"}]}') == "mcp", "MCP_Servers (any case) refused as mcp")
-ok(why('{"model":"m","tools":[{"type":"web_fetch_x_result","name":"w"}]}') == "server-web-tool", "a web tool type merely ending in _result is still a web tool")
+ok(why('{"model":"m","tools":[{"type":"web_fetch_x_result","name":"w"}]}') == "pass", "a made-up type with _result passes as a result (no tool the API knows; nothing reaches out)")
+ok(why('{"model":"m","tools":[{"type":"web_fetch_20990101","name":"w"}]}') == "server-web-tool", "a future-dated web tool type: a web tool")
 ok(why('{"model":"m","messages":[{"role":"assistant","content":[{"type":"web_fetch_tool_result","tool_use_id":"t","content":{}}]}]}') == "pass", "a *_tool_result passes")
 -- the decoder: 1, 2 and 3 byte characters
 ok(T.read_string('"a\\u00e9b"', 1) == "a\195\169b", "\\u00e9 decodes to two bytes")
@@ -65,6 +66,11 @@ do
   ok(ctx.count == 3 and ctx.types[1] == "bash_20250124" and ctx.types[2] == "text_editor_20250728", "the top-level tools counted, their types kept")
 end
 
+-- web search and fetch results and errors in the conversation are not tools
+for _, ty in ipairs({ "web_search_tool_result", "web_search_result", "web_search_result_location", "web_fetch_result",
+                      "web_fetch_tool_result", "web_search_tool_result_error", "web_fetch_tool_error" }) do
+  ok(why('{"messages":[{"content":[{"type":"' .. ty .. '","x":1}]}]}') == "pass", ty .. " in the conversation passes")
+end
 -- what the walk validates: commas, colons, escapes in what it decodes
 for _, b in ipairs({ '{"a":1 "b":2}', '{"a" 1}', '{"a":[1 2]}', '{"\\u00zz":1}', '{"type":"\\u12"}' }) do
   ok(why(b) == "unreadable", "malformed, refused: " .. b)
@@ -260,6 +266,14 @@ do
   r, dm = handle({ body = '{"model":"' .. string.rep("m", 120) .. '"}' })
   ok(r and dm["airlock.intercept:refused"] == "too-large", "a body over MAX_BODY refused")
   T.MAX_BODY = save
+end
+-- Remote Control's exemption is that one path, not any path ending like it
+do
+  local rc = '{"events":[{"type":"system","mcp_servers":[]}]}'
+  local function at(path) local r, dm = handle({ path = path, body = rc, paths = "log" }); return r, dm end
+  local r1 = at("/v1/code/sessions/cse_1/worker/events")
+  local r2 = at("/v1/agents/x/worker/events")
+  ok(r1 == nil and r2 ~= nil, "the exemption: /v1/code/sessions/<id>/worker/events only")
 end
 -- a route without the check's settings: everything enforced (fail closed)
 do

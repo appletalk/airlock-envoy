@@ -254,8 +254,9 @@ intercept agent-web anthropic prepare
   Answers are streamed, with about 4 MiB held back per connection when a box stops reading. Measured
   (`LOAD=9 WORKERS=20 test/intercept-e2e.sh`): three listeners each at their cap with 15 MiB
   requests, 20 worker threads, nine rounds: Envoy peaked at 1.9 GiB and stayed there. The
-  total grows by about 256 MiB per intercepting listener at its cap, so the unit's
-  `MemoryMax` (4G) would be reached with ten or so listeners at their cap at once (each a
+  total grows by about 256 MiB per intercepting listener at its cap, plus the check's copies per
+  worker thread, so with 20 threads the unit's `MemoryMax` (4G) would be reached with ten or so
+  listeners at their cap at once (fewer on a host with more threads) (each a
   different box: a box has one socket); raise it for a site with that many. Nothing acts site-wide, so one box's load doesn't make another
   listener refuse. The check runs on Envoy's worker threads, which every listener shares: the
   worst 16 MiB body costs under 0.8 s of one (measured with the compiler off, as in
@@ -269,8 +270,9 @@ intercept agent-web anthropic prepare
 |---|---|---|
 | `sudo airlock-envoy-apply` | root | Check, render, validate and apply `/etc/airlock-envoy/site.conf` |
 | `sudo airlock-envoy-apply [--yes] FILE` | root | Show FILE's change, ask (`--yes` skips), install it as the site file, apply |
-| `airlock-envoy-apply --check [FILE]` | root (any user, for a site file with no `credential` or `ca`: Envoy's validate needs those files) | Check everything and show the change, without applying |
-| `airlock-envoy-apply --list [FILE]` | any user who can read FILE | Print each listener's destinations |
+| `airlock-envoy-apply --check [FILE]` | root (any user, for a site file with no `credential` or `ca`: Envoy's validate needs those files; an `intercept` line is checked against stand-in certificates) | Check everything and show the change, without applying |
+| `sudo airlock-envoy-apply --publish-ca` | root | Copy the interception CA beside the socket of each listener with an `intercept` line, nothing else (`airlock-envoy-ca mint` and `rotate` run it) |
+| `airlock-envoy-apply --list [FILE]` | any user who can read FILE | Print each listener's destinations (and its `intercept` state) |
 | `airlock-envoy-apply --render [FILE]` | any user who can read FILE | Print the Envoy config |
 | `airlock-envoy-apply --render-web [FILE]` | any user who can read FILE | Print the web Envoy's config |
 | `airlock-envoy-apply --clients NAME [FILE]` | any user who can read FILE | Print listener NAME's client manifest |

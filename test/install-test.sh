@@ -148,13 +148,13 @@ ck "envoy and the box socket active" '[ "$(x systemctl is-active airlock-envoy a
 # ignore the key): checked where the distribution has it.
 if [ "$(x systemctl --version | awk 'NR == 1 { print $2 }')" -ge 253 ]; then
   x sh -c 'cat > /root/t-logfilter.sh' <<'EOF'
-printf '%s\n' "    'authorization', 'Bearer T-LEAK-1'" "  'Proxy-Authorization', 'Basic T-LEAK-2'" "authorization: Bearer T-LEAK-3" "    'x-api-key', 'T-LEAK-4'" "    'other', 'sk-ant-oat01-T-LEAK-5'" "    'cookie', 'T-LEAK-6'" "    ':authority', 't-kept'"
+printf '%s\n' "    'authorization', 'Bearer T-LEAK-1'" "  'Proxy-Authorization', 'Basic T-LEAK-2'" "authorization: Bearer T-LEAK-3" "    'x-api-key', 'T-LEAK-4'" "    'other', 'sk-ant-oat01-T-LEAK-5'" "    'cookie', 'T-LEAK-6'" "    ':authority', 't-kept'" '{"user_agent":"x-api-key sk-ant- Bearer x","path":"/t-kept-json"}'
 EOF
   x sh -c '{ printf "[Service]\nType=oneshot\nExecStart=/bin/sh /root/t-logfilter.sh\n"; grep "^LogFilterPatterns=" /etc/systemd/system/airlock-envoy.service; } > /etc/systemd/system/t-logfilter.service && systemctl daemon-reload && systemctl start t-logfilter.service' || true
   x journalctl --sync 2>/dev/null || true
   lf="$(x journalctl -q -o cat -u t-logfilter 2>/dev/null || true)"
   ck "LogFilterPatterns keeps a crash dump's credential lines out of the journal, other lines kept" \
-     'x grep -q "^LogFilterPatterns=" /etc/systemd/system/t-logfilter.service && [[ "$lf" == *t-kept* ]] && [[ "$lf" != *T-LEAK* ]]'
+     'x grep -q "^LogFilterPatterns=" /etc/systemd/system/t-logfilter.service && [[ "$lf" == *t-kept* ]] && [[ "$lf" == *t-kept-json* ]] && [[ "$lf" != *T-LEAK* ]]'
   [[ "$lf" == *t-kept* ]] || x journalctl -u t-logfilter --no-pager -n 20 2>/dev/null | sed 's/^/       /' || true
   x sh -c 'rm -f /etc/systemd/system/t-logfilter.service /root/t-logfilter.sh && systemctl daemon-reload' || true
 else echo "skip LogFilterPatterns: systemd older than 253 ignores it"; fi
@@ -541,6 +541,40 @@ ck "interception CA: a plain user can't read the set or run status" \
 x rm -f /etc/airlock-envoy/intercept/platform.claude.com.yaml
 ck "interception CA: a broken set fails the check unit" '! x systemctl start airlock-envoy-ca-check.service && [ "$(x systemctl is-failed airlock-envoy-ca-check.service)" = failed ]'
 x systemctl reset-failed airlock-envoy-ca-check.service
+x sh -c 'rm -f /etc/airlock-envoy/intercept/*'
+# Interception as root, start to end: prepare publishes the CA beside the socket and in /etc
+# without touching the socket or Envoy's config; on intercepts, still without recreating the
+# socket; a rotate republishes the CA; no line takes it away; a listener gone takes its ca.conf.
+CA_RUN=/run/airlock-envoy/client/c-anthropic.ca.crt CA_ETC=/etc/airlock-envoy/clients/c-anthropic.ca.crt
+x sh -c 'printf "mint\n\n\n" | script -qec "airlock-envoy-ca mint" /dev/null' >/dev/null 2>&1 || true
+ino="$(x stat -c %i "$S")"
+site "intercept c-anthropic anthropic prepare"
+out="$(x airlock-envoy-apply 2>&1)" && rc=0 || rc=$?
+ck "intercept prepare: applied; the CA beside the socket (root 0644, the client reads it) and in /etc, the set's own" \
+   '[ "$rc" = 0 ] && x cmp -s /etc/airlock-envoy/intercept/ca.crt "$CA_RUN" && x cmp -s /etc/airlock-envoy/intercept/ca.crt "$CA_ETC" && [ "$(x stat -c %U:%G:%a "$CA_RUN")" = root:root:644 ] && x runuser -u client -- cat "$CA_RUN" >/dev/null'
+ck "intercept prepare: the socket not recreated, ca.conf beside client.conf, Envoy's config without interception" \
+   '[ "$(x stat -c %i "$S")" = "$ino" ] && x test -f /etc/systemd/system/airlock-envoy-proxy@c-anthropic.socket.d/ca.conf && ! x grep -q icept- /etc/airlock-envoy/envoy.yaml'
+x systemctl restart airlock-envoy-proxy@c-anthropic.socket
+ck "a socket's start copies its CA in again" 'x cmp -s /etc/airlock-envoy/intercept/ca.crt "$CA_RUN"'
+ino="$(x stat -c %i "$S")"
+site "intercept c-anthropic anthropic on"
+out="$(x airlock-envoy-apply 2>&1)" && rc=0 || rc=$?
+ck "intercept on: applied, Envoy active with the intercepting listeners, the socket not recreated; the change was listed" \
+   '[ "$rc" = 0 ] && x grep -q "icept-c-anthropic-api.anthropic.com" /etc/airlock-envoy/envoy.yaml && [ "$(x systemctl is-active airlock-envoy)" = active ] && [ "$(x stat -c %i "$S")" = "$ino" ] && [[ "$out" == *"+ c-anthropic intercept anthropic on"* ]]'
+fp1="$(x sha256sum "$CA_RUN" | cut -c1-64)"
+x sh -c 'printf "mint\n\nrotate\n" | script -qec "airlock-envoy-ca rotate" /dev/null' >/dev/null 2>&1 || true
+ck "rotate: the new CA published beside the socket (airlock-envoy-ca runs --publish-ca)" \
+   '[ "$(x sha256sum "$CA_RUN" | cut -c1-64)" != "$fp1" ] && x cmp -s /etc/airlock-envoy/intercept/ca.crt "$CA_RUN" && x cmp -s /etc/airlock-envoy/intercept/ca.crt "$CA_ETC"'
+site
+out="$(x airlock-envoy-apply 2>&1)" && rc=0 || rc=$?
+ck "no intercept line: the CA gone from beside the socket and from /etc, Envoy's config without interception" \
+   '[ "$rc" = 0 ] && ! x test -e "$CA_RUN" && ! x test -e "$CA_ETC" && ! x grep -q icept- /etc/airlock-envoy/envoy.yaml'
+site "extra @anthropic" "client extra client" "intercept extra anthropic prepare"
+x airlock-envoy-apply >/dev/null 2>&1 || true
+site
+x airlock-envoy-apply >/dev/null 2>&1 || true
+ck "a listener gone: its drop-ins (client.conf, ca.conf) and its CA gone" \
+   '! x test -e /etc/systemd/system/airlock-envoy-proxy@extra.socket.d && ! x test -e /run/airlock-envoy/client/extra.ca.crt && ! x test -e /etc/airlock-envoy/clients/extra.ca.crt'
 x sh -c 'rm -f /etc/airlock-envoy/intercept/*'
 # Plain HTTP with a credential: the helper, apply's checks, injection, and no secret in sight.
 httpget() {  # httpget <socket> <url>: a plain-HTTP request through a box socket, as $TUSER
