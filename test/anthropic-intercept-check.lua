@@ -1,0 +1,161 @@
+-- Unit tests for install/anthropic-intercept.lua: run with `luajit test/anthropic-intercept-check.lua`
+-- from the repo root. The bodies are the interception spike's (lab-tested), plus the modes.
+local T = dofile("install/anthropic-intercept.lua")
+local fails, n = 0, 0
+local function ok(c, name) n = n + 1; if c then print("ok   " .. name) else print("FAIL " .. name); fails = fails + 1 end end
+
+-- ---- the body walk ----------------------------------------------------------------------------
+local function why(b) local okp, ctx = pcall(T.check_body, b); if not okp then return "unreadable" end return ctx.why or "pass", ctx end
+
+local refused = {
+  { "server-web-tool", '{"model":"m","tools":[{"name":"Read","input_schema":{}},{"type":"web_search_20250305","name":"w"}],"messages":[]}' },
+  { "server-web-tool", '{"model":"m","tools":[{"type":"web_fetch_20250910","name":"w"}],"messages":[]}' },
+  { "server-web-tool", '{"model":"m","tools":[{"\\u0074ype":"web_search_20250305","name":"w"}],"messages":[]}' },
+  { "server-web-tool", '{"model":"m","tools":[{"type":"web\\u005fsearch_20250305","name":"w"}],"messages":[]}' },
+  { "server-web-tool", '{"model":"m","tools":[{"type":"web_fetch_20250910","name":"w"}],"tools":[],"messages":[]}' },
+  { "server-web-tool", '{"model":"m","tools":[],"tools":[{"type":"web_fetch_20260318","name":"w"}],"messages":[]}' },
+  { "server-web-tool", '{"model":"m","tools":[{"type":" WEB_SEARCH_20260318 ","name":"w"}],"messages":[]}' },
+  { "server-web-tool", '{"model":"m","tools":[{"type":"web_search","name":"w"}],"messages":[]}' },
+  { "server-web-tool", '{"requests":[{"custom_id":"a","params":{"model":"m","tools":[{"type":"web_search_20250305","name":"w"}],"messages":[]}}]}' },
+  { "mcp", '{"model":"m","mcp_servers":[{"type":"url","url":"https://example.org/sse","name":"x"}],"messages":[]}' },
+  { "mcp", '{"model":"m","tools":[{"type":"mcp_toolset","mcp_server_name":"x"}],"messages":[]}' },
+  { "mcp", '{"model":"m","mcp_servers":[{"name":"x"}],"messages":[]}' },
+  { "url-source", '{"model":"m","messages":[{"role":"user","content":[{"type":"document","source":{"type":"url","url":"https://example.org/a.pdf"}}]}]}' },
+  { "agent-toolset", '{"name":"a","model":"m","tools":[{"type":"agent_toolset_20260401","configs":[{"type":"web_search","enabled":true}]}]}' },
+  { "remote-resource", '{"agent":"a","resources":[{"type":"github_repository","url":"https://example.org/o/r"}]}' },
+  { "sandbox-egress", '{"name":"e","config":{"type":"cloud","networking":{"type":"unrestricted"}}}' },
+  { "sandbox-egress", '{"name":"e","config":{"type":"cloud","packages":{"pip":["x"]}}}' },
+}
+for _, c in ipairs(refused) do
+  local w = why(c[2])
+  ok(w == c[1], "refused as " .. c[1] .. ": " .. c[2]:sub(1, 70) .. (w ~= c[1] and (" (got " .. w .. ")") or ""))
+end
+for _, b in ipairs({
+  '{"model":"m","messages":[{"role":"assistant","content":[{"type":"web_search_tool_result","tool_use_id":"x","content":[]}]}],"tools":[{"name":"Read","input_schema":{"type":"object","properties":{"type":{"type":"string"}}}}]}',
+  '{"model":"m","messages":[{"role":"assistant","content":[{"type":"tool_use","id":"t","name":"x","input":{"type":"url","networking":"on"}}]}]}',
+  '{"name":"e","config":{"type":"cloud","networking":{"type":"limited"}}}',
+  '{"model":"m","messages":[{"role":"user","content":[{"type":"web_fetch_tool_result","tool_use_id":"t","content":{}}]}]}',
+  ' {"model":"m","n":-1.5e+3,"a":[true,false,null,{}],"s":"\\"type\\":\\"web_search\\" \\u00e9"}\n',
+}) do
+  local w = why(b)
+  ok(w == "pass", "passes: " .. b:sub(1, 70) .. (w ~= "pass" and (" (got " .. w .. ")") or ""))
+end
+for _, b in ipairs({ "not json", "[1,2]", '{"model":"m"} {"tools":[]}', '{"model":"m",', "",
+                     '{"a":' .. string.rep("[", 300) .. string.rep("]", 300) .. '}' }) do
+  ok(why(b) == "unreadable", "unreadable: " .. b:sub(1, 40))
+end
+-- the value cap: just under passes, just over is unreadable
+do
+  local save = T.MAX_VALUES
+  T.MAX_VALUES = 1000
+  ok(why('{"a":[' .. string.rep("0,", 997) .. '0]}') == "pass", "a body at the value cap passes")
+  ok(why('{"a":[' .. string.rep("0,", 998) .. '0]}') == "unreadable", "a body over the value cap is unreadable")
+  T.MAX_VALUES = save
+end
+do
+  local _, ctx = why('{"model":"m","tools":[{"name":"Read"},{"type":"bash_20250124","name":"b"},{"type":"text_editor_20250728","name":"e"}]}')
+  ok(ctx.count == 3 and ctx.types[1] == "bash_20250124" and ctx.types[2] == "text_editor_20250728", "the top-level tools counted, their types kept")
+end
+
+-- ---- paths ------------------------------------------------------------------------------------
+local A, P = "api.anthropic.com", "platform.claude.com"
+for _, c in ipairs({
+  { true,  A, "POST", "/v1/messages?beta=true" },
+  { true,  A, "POST", "/v1/messages/count_tokens" },
+  { true,  A, "POST", "/v1/code/sessions/cse_017abc/worker/events" },
+  { true,  A, "GET",  "/v1/sessions/sess_01x" },
+  { true,  A, "GET",  "/api/eval/sdk-abc123" },
+  { true,  A, "GET",  "/api/claude_cli/bootstrap" },
+  { true,  P, "POST", "/v1/oauth/token" },
+  { false, A, "GET",  "/v1/messages" },
+  { false, A, "POST", "/v1/sessions" },
+  { false, A, "POST", "/v1/agents" },
+  { false, A, "POST", "/v1/environments/x" },
+  { false, A, "GET",  "/api/web/domain_info?domain=example.org" },
+  { false, A, "POST", "/v1/messages/../../v1/agents" },
+  { false, A, "POST", "/v1/code/sessions/a/b/c/d" },
+  { false, P, "GET",  "/v1/organizations" },
+  { false, P, "POST", "/v1/messages" },
+  { false, "example.org", "POST", "/v1/messages" },
+}) do
+  ok(T.path_known(c[2], c[3], c[4]) == c[1], (c[1] and "known: " or "unknown: ") .. c[2] .. " " .. c[3] .. " " .. c[4])
+end
+
+-- ---- modes --------------------------------------------------------------------------------------
+ok(T.decide("unknown-path", { paths = "log", content = "enforce" }) == "warn", "paths log: an unknown path warns")
+ok(T.decide("unknown-path", { paths = "enforce", content = "off" }) == "refuse", "paths enforce: refused")
+ok(T.decide("unknown-path", { paths = "off", content = "enforce" }) == nil, "paths off: nothing")
+ok(T.decide("mcp", { paths = "enforce", content = "log" }) == "warn", "content log: a reach-out warns")
+ok(T.decide("check-error", { paths = "off", content = "off" }) == "refuse", "a check error refuses whatever the modes")
+ok(T.decide("no-such-rule", { paths = "off", content = "off" }) == "refuse", "an unknown rule name refuses")
+ok(T.refusal_body("mcp"):find('"type":"invalid_request_error"', 1, true) ~= nil, "a refusal is invalid_request_error")
+
+-- ---- the filter, with a fake handle ------------------------------------------------------------
+local function handle(o)
+  local resp, dm = nil, {}
+  local h = {}
+  local hdr = { [":method"] = o.method or "POST", [":path"] = o.path or "/v1/messages", ["content-encoding"] = o.enc }
+  function h:headers() return { get = function(_, k) return hdr[k] end } end
+  function h:metadata()
+    local m = { host = o.host or A, paths = o.paths, content = o.content, usage = "yes" }
+    return { get = function(_, k) return m[k] end }
+  end
+  function h:body()
+    if o.throw then error("boom") end
+    if not o.body then return nil end
+    return { length = function() return #o.body end, getBytes = function(_, a, l) return o.body:sub(a + 1, a + l) end }
+  end
+  function h:streamInfo() return { dynamicMetadata = function() return { set = function(_, ns, k, v) dm[ns .. ":" .. k] = v end } end } end
+  function h:respond(hd, b) resp = { status = hd[":status"], body = b, marker = hd["x-airlock-envoy"] } end
+  envoy_on_request(h)
+  return resp, dm
+end
+local web = '{"model":"m","tools":[{"type":"web_search_20250305","name":"w"}],"messages":[]}'
+local r, dm = handle({ body = web, paths = "log", content = "enforce" })
+ok(r and r.status == "400" and r.marker == "refused" and dm["airlock.intercept:refused"] == "server-web-tool"
+   and dm["airlock.intercept:refused_type"] == "web_search_20250305", "content enforce: a web tool refused with 400, the rule and type logged")
+r, dm = handle({ body = web, paths = "log", content = "log" })
+ok(r == nil and dm["airlock.intercept:would_refuse"] == "server-web-tool", "content log: passes, would_refuse says why")
+r, dm = handle({ body = web, paths = "log", content = "off" })
+ok(r == nil and dm["airlock.intercept:would_refuse"] == nil, "content off: passes, nothing said")
+r, dm = handle({ path = "/v1/agents", body = '{"model":"m"}', paths = "log", content = "enforce" })
+ok(r == nil and dm["airlock.intercept:would_refuse"] == "unknown-path", "paths log: an unknown path passes, would_refuse says so")
+r, dm = handle({ path = "/v1/agents", body = '{"model":"m"}', paths = "enforce", content = "enforce" })
+ok(r and r.status == "400" and dm["airlock.intercept:refused"] == "unknown-path", "paths enforce: an unknown path refused")
+r, dm = handle({ path = "/v1/agents", body = web, paths = "log", content = "log" })
+ok(r == nil and dm["airlock.intercept:would_refuse"] == "unknown-path,server-web-tool", "both on log: both warnings")
+r, dm = handle({ body = '{"model":"m"}', throw = true, paths = "off", content = "off" })
+ok(r == nil, "content off: the body isn't read (no error from it)")
+r, dm = handle({ body = '{"model":"m"}', throw = true, paths = "log", content = "enforce" })
+ok(r and r.status == "400" and dm["airlock.intercept:refused"] == "check-error", "an error in the check refuses (fail closed)")
+r, dm = handle({ body = '{"model":"m"}', throw = true, paths = "log", content = "log" })
+ok(r and dm["airlock.intercept:refused"] == "check-error", "an error refuses even with content on log")
+r, dm = handle({ body = "x", enc = "gzip" })
+ok(r and dm["airlock.intercept:refused"] == "encoded-body", "a compressed body refused")
+r, dm = handle({ body = "not json" })
+ok(r and dm["airlock.intercept:refused"] == "unreadable-body", "an unreadable body refused")
+r, dm = handle({ method = "GET", path = "/api/hello", body = '{"a":1}' })
+ok(r and dm["airlock.intercept:refused"] == "body-on-read", "a body on GET refused")
+r, dm = handle({ method = "GET", path = "/api/web/domain_info?domain=example.org", paths = "log" })
+ok(r and dm["airlock.intercept:refused"] == "domain-check" and dm["airlock.intercept:query_keys"] == "domain", "the web domain check refused, its query key logged")
+local rc = '{"events":[{"type":"system","subtype":"init","mcp_servers":[],"tools":["mcp__x__y"]}]}'
+r, dm = handle({ path = "/v1/code/sessions/cse_017abc/worker/events", body = rc })
+ok(r == nil and dm["airlock.intercept:exempt"] == "remote-control-events:mcp", "Remote Control's event upload: exempt, marked")
+r, dm = handle({ path = "/v1/code/sessions/cse_017abc/worker/events/x", body = rc, paths = "log" })
+ok(r and dm["airlock.intercept:refused"] == "mcp", "the same body on a look-alike path refused")
+r, dm = handle({ path = "/v1/code/sessions/cse_017abc/worker/events", body = "not json" })
+ok(r and dm["airlock.intercept:refused"] == "unreadable-body", "an unreadable event upload still refused")
+r, dm = handle({ body = '{"model":"m","tools":[{"name":"Read"},{"type":"bash_20250124","name":"b"},{"type":"Evil Type!","name":"x"}]}' })
+ok(r == nil and dm["airlock.intercept:tool_count"] == 3 and dm["airlock.intercept:typed_tools"] == "bash_20250124,other", "tool count and plain-name types logged")
+r, dm = handle({ path = "/v1/messages?beta=true&x%22=1", body = '{"model":"m"}' })
+ok(r == nil and dm["airlock.intercept:query_keys"] == "beta&other", "query keys plain names only")
+r, dm = handle({ host = P, path = "/v1/oauth/token", body = "grant_type=refresh_token&refresh_token=SECRET", content = "off", paths = "enforce" })
+ok(r == nil and dm["airlock.intercept:would_refuse"] == nil, "platform: the token refresh passes, its body unread (content off)")
+
+-- ---- usage --------------------------------------------------------------------------------------
+local found = T.scan_usage({ 'data: {"usage":{"input_tokens":12,"cache_read_inp', 'ut_tokens":7}}\n',
+  'data: {"text":"\\"output_tokens\\": 999"}\n', 'data: {"usage":{"output_tokens":34}}\n' }, {})
+ok(found.input_tokens == 12 and found.cache_read_input_tokens == 7 and found.output_tokens == 34, "usage across chunk edges, not fooled by model text")
+
+print(fails .. " failed of " .. n)
+os.exit(fails == 0 and 0 or 1)

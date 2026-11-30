@@ -1,0 +1,406 @@
+-- airlock-envoy: the request check of an intercepted Anthropic tunnel (intercept <listener>
+-- anthropic on). Inlined into the rendered config by airlock-envoy-apply, on each intercepting
+-- listener's internal listeners. The route's metadata says which host this is and what each
+-- family of rules does there: off, log (a request a rule would refuse passes; its log line says
+-- which rule, in "would_refuse") or enforce (refused with 400 invalid_request_error, never sent
+-- upstream; its log line says which rule, in "refused", and the type that tripped it).
+--
+-- paths: the endpoints Claude Code uses (PATHS below, per host), method and path without the
+-- query. A DRAFT list, written from the lab's summary (2026-11-30): run it on log first and
+-- complete it from what the log shows before enforcing it.
+--
+-- content: what the API would fetch or reach on the box's behalf. The whole body is read by a
+-- JSON parser (json_to_metadata keeps only scalars, and a text search is beaten by \u escapes,
+-- which JSON allows in keys and values), and every object at every depth is looked at, so
+-- nesting (a batch's requests[].params.tools) hides nothing. A "type" is compared in lower case
+-- without surrounding space:
+-- - anywhere: a type naming a server-side web tool, dated or not (web_search, web_fetch,
+--   web_search_<date>...; the results of earlier searches in the conversation, *_result, are not
+--   tools and pass), a type starting with mcp (the MCP connector: Anthropic's servers reach a
+--   URL) or agent_toolset (Managed Agents' bundle, web tools on by default), a type
+--   github_repository (a session resource Anthropic clones), and a key named mcp_servers;
+-- - where it means a fetch: a type url under a "source" key (a document or image the server
+--   fetches), a type other than limited under "networking" (a sandbox's egress), and a
+--   "packages" key under "config" (an environment's package installs). Scoped so that a tool's
+--   input in the conversation that merely says {"type":"url"} doesn't refuse every later turn.
+-- Also content: WebFetch's domain check (GET /api/web/domain_info: a name the box chooses,
+-- handed to a service that may resolve it, a possible DNS channel), and what can't be read: a
+-- compressed body, a body that isn't one JSON object (or is too deep, or has too many values),
+-- a body on GET, HEAD or OPTIONS (over HTTP/2 a GET can carry one without content-length).
+-- Remote Control's event upload (POST /v1/code/sessions/<id>/worker/events) relays the
+-- session's own events, which name its MCP servers and tools: the reach-out rules are skipped
+-- there (the body is still read as JSON).
+--
+-- Any error in the check refuses the request, whatever the modes: never pass what wasn't
+-- checked. Only counts, model names, plain-name tool types and query keys reach the log; never
+-- a header value or a body. Plain Lua 5.1 (LuaJIT, as in Envoy), no modules.
+
+-- Envoy's unit sets MemoryDenyWriteExecute: see github-graphql.lua.
+if jit then jit.off() end
+
+local M = {}
+local NS = "airlock.intercept"
+local find, sub, byte, char, floor, lower, match = string.find, string.sub, string.byte, string.char, math.floor, string.lower, string.match
+
+-- Bounds on the work one request can cause (the check runs on Envoy's worker threads, which
+-- every listener shares). Envoy's buffer limit on the listener (the same size) stops a larger
+-- body first, with 413.
+M.MAX_BODY = 67108864
+M.MAX_DEPTH = 256
+M.MAX_VALUES = 2000000
+
+-- ---- paths (DRAFT: from the lab's summary; complete from the log before enforcing) ----------
+-- Each entry: methods ("*" for any) and a Lua pattern for the path without its query, anchored.
+-- An id is a run of letters, digits, _ and -.
+local ID = "[%w_%-]+"
+M.PATHS = {
+  ["api.anthropic.com"] = {
+    -- model calls and token counting
+    { "POST", "^/v1/messages$" },
+    { "POST", "^/v1/messages/count_tokens$" },
+    -- Remote Control (worker, heartbeat, events, delivery, presence, bridge, stream)
+    { "*", "^/v1/code/sessions$" },
+    { "*", "^/v1/code/sessions/" .. ID .. "$" },
+    { "*", "^/v1/code/sessions/" .. ID .. "/[%w_]+$" },
+    { "*", "^/v1/code/sessions/" .. ID .. "/worker/[%w_]+$" },
+    { "GET|PATCH", "^/v1/sessions/" .. ID .. "$" },
+    { "POST", "^/v1/sessions/" .. ID .. "/archive$" },
+    -- startup, fast mode, the training-consent notice, the account
+    { "GET", "^/api/claude_cli/bootstrap$" },
+    { "GET|HEAD", "^/api/hello$" },
+    { "GET", "^/api/directory/server%-urls$" },
+    { "*", "^/api/claude_code_penguin_mode$" },
+    { "*", "^/api/claude_code_grove$" },
+    { "*", "^/api/oauth/profile$" },
+    { "*", "^/api/oauth/claude_cli/roles$" },
+    -- feature flags
+    { "*", "^/api/eval/sdk%-" .. ID .. "$" },
+  },
+  ["platform.claude.com"] = {
+    { "POST", "^/v1/oauth/token$" },
+    { "*", "^/v1/oauth/hello$" },
+  },
+}
+
+function M.path_known(host, method, path)
+  local list = M.PATHS[host]
+  if not list then return false end
+  path = match(path, "^[^?]*")
+  for _, e in ipairs(list) do
+    local ok = e[1] == "*"
+    if not ok then
+      for m in string.gmatch(e[1], "[^|]+") do if m == method then ok = true break end end
+    end
+    if ok and find(path, e[2]) then return true end
+  end
+  return false
+end
+
+-- ---- strict-enough JSON, walked whole -------------------------------------------------------
+
+local ESC = { [34] = '"', [92] = "\\", [47] = "/", [98] = "\b", [102] = "\f", [110] = "\n", [114] = "\r", [116] = "\t" }
+
+local function ws(s, i)
+  local _, e = find(s, "^[ \t\r\n]*", i)
+  return e + 1
+end
+
+local function skip_string(s, i)  -- s at i is '"'; the index after the closing quote
+  local j = i + 1
+  while true do
+    local a = find(s, '["\\]', j)
+    if not a then error("unterminated string") end
+    if byte(s, a) == 34 then return a + 1 end
+    j = a + 2
+  end
+end
+
+local function read_string(s, i)  -- decoded string, index after it
+  local a = find(s, '["\\]', i + 1)
+  if not a then error("unterminated string") end
+  if byte(s, a) == 34 then return sub(s, i + 1, a - 1), a + 1 end  -- no escapes: the common case
+  local out, j = {}, i + 1
+  while true do
+    a = find(s, '["\\]', j)
+    if not a then error("unterminated string") end
+    out[#out + 1] = sub(s, j, a - 1)
+    if byte(s, a) == 34 then return table.concat(out), a + 1 end
+    local c = byte(s, a + 1)
+    if c == 117 then
+      local hex = sub(s, a + 2, a + 5)
+      if not find(hex, "^%x%x%x%x$") then error("bad escape") end
+      local n = tonumber(hex, 16)
+      if n < 0x80 then out[#out + 1] = char(n)
+      elseif n < 0x800 then out[#out + 1] = char(0xC0 + floor(n / 64), 0x80 + n % 64)
+      else out[#out + 1] = char(0xE0 + floor(n / 4096), 0x80 + floor(n / 64) % 64, 0x80 + n % 64) end
+      j = a + 6
+    elseif ESC[c] then
+      out[#out + 1] = ESC[c]
+      j = a + 2
+    else error("bad escape") end
+  end
+end
+
+-- The reach-out rule a type trips, or nil.
+function M.verdict_for_type(t, parent)
+  t = lower(t)
+  t = match(t, "^%s*(.-)%s*$")
+  if (find(t, "^web_search") or find(t, "^web_fetch")) and not find(t, "_result$") then return "server-web-tool" end
+  if find(t, "^mcp") then return "mcp" end
+  if find(t, "^agent_toolset") then return "agent-toolset" end
+  if t == "github_repository" then return "remote-resource" end
+  if parent == "source" and t == "url" then return "url-source" end
+  if parent == "networking" and t ~= "limited" then return "sandbox-egress" end
+  return nil
+end
+
+-- ctx: why (the first rule tripped) and what (the type or key that tripped it), types and count
+-- (the top-level tools, for the log), n (values walked, capped). tools_entry: this value is an
+-- entry of the top-level tools list. parent: the key this value sits under (lower case).
+local function trip(ctx, why, what)
+  if why and not ctx.why then ctx.why, ctx.what = why, what end
+end
+
+local walk
+walk = function(s, i, depth, ctx, tools_entry, parent)
+  if depth > M.MAX_DEPTH then error("too deep") end
+  ctx.n = ctx.n + 1
+  if ctx.n > M.MAX_VALUES then error("too many values") end
+  local b = byte(s, i)
+  if b == 34 then return skip_string(s, i) end
+  if b == 91 then
+    i = ws(s, i + 1)
+    if byte(s, i) == 93 then return i + 1 end
+    while true do
+      i = ws(s, walk(s, i, depth + 1, ctx, false, parent))
+      local c = byte(s, i)
+      if c == 93 then return i + 1 end
+      if c ~= 44 then error("comma expected") end
+      i = ws(s, i + 1)
+    end
+  end
+  if b == 123 then
+    i = ws(s, i + 1)
+    if byte(s, i) == 125 then return i + 1 end
+    while true do
+      if byte(s, i) ~= 34 then error("key expected") end
+      local key
+      key, i = read_string(s, i)
+      i = ws(s, i)
+      if byte(s, i) ~= 58 then error("colon expected") end
+      i = ws(s, i + 1)
+      local k = lower(key)
+      if k == "mcp_servers" then trip(ctx, "mcp", "mcp_servers") end
+      if k == "packages" and parent == "config" then trip(ctx, "sandbox-egress", "packages") end
+      if key == "type" and byte(s, i) == 34 then
+        local v
+        v, i = read_string(s, i)
+        trip(ctx, M.verdict_for_type(v, parent), v)
+        if tools_entry then ctx.types[#ctx.types + 1] = v end
+      elseif depth == 1 and key == "tools" and byte(s, i) == 91 then
+        i = ws(s, i + 1)
+        if byte(s, i) == 93 then
+          i = i + 1
+        else
+          while true do
+            ctx.count = ctx.count + 1
+            i = ws(s, walk(s, i, depth + 2, ctx, true, "tools"))
+            local c = byte(s, i)
+            if c == 93 then i = i + 1 break end
+            if c ~= 44 then error("comma expected") end
+            i = ws(s, i + 1)
+          end
+        end
+      else
+        i = walk(s, i, depth + 1, ctx, false, k)
+      end
+      i = ws(s, i)
+      local c = byte(s, i)
+      if c == 125 then return i + 1 end
+      if c ~= 44 then error("comma expected") end
+      i = ws(s, i + 1)
+    end
+  end
+  local _, e = find(s, "^[%w%.%+%-]+", i)
+  if not e then error("value expected") end
+  return e + 1
+end
+
+-- The body's facts: why/what (a reach-out rule), types, count. Errors if it isn't one JSON
+-- object (or is too deep, or has too many values).
+function M.check_body(s)
+  local ctx = { types = {}, count = 0, n = 0 }
+  local i = ws(s, 1)
+  if byte(s, i) ~= 123 then error("not a JSON object") end
+  i = walk(s, i, 1, ctx, false, nil)
+  if ws(s, i) <= #s then error("text after the object") end
+  return ctx
+end
+
+-- Only plain names reach the log: a tool type or a query key is the client's text.
+function M.plain(v)
+  if type(v) == "string" and find(v, "^[a-z0-9_]+$") and #v <= 64 then return v end
+  return "other"
+end
+
+M.FAMILY = {
+  ["unknown-path"] = "paths",
+  ["server-web-tool"] = "content", ["mcp"] = "content", ["url-source"] = "content",
+  ["agent-toolset"] = "content", ["remote-resource"] = "content", ["sandbox-egress"] = "content",
+  ["domain-check"] = "content", ["encoded-body"] = "content", ["unreadable-body"] = "content",
+  ["body-on-read"] = "content", ["too-large"] = "content",
+  ["check-error"] = "always",
+}
+M.MSG = {
+  ["unknown-path"] = "this endpoint is not on the list for this host",
+  ["server-web-tool"] = "server-side web tools are refused here",
+  ["mcp"] = "MCP servers reached by the API are refused here",
+  ["url-source"] = "content the API fetches by URL is refused here",
+  ["agent-toolset"] = "agent toolsets (server-side tools) are refused here",
+  ["remote-resource"] = "resources the API fetches are refused here",
+  ["sandbox-egress"] = "sandbox network access and package installs are refused here",
+  ["domain-check"] = "the web domain check is refused here (no web fetch from this host)",
+  ["encoded-body"] = "compressed request bodies are refused here",
+  ["unreadable-body"] = "a request body that is not one readable JSON object is refused here",
+  ["body-on-read"] = "a body on GET, HEAD or OPTIONS is refused here",
+  ["too-large"] = "the request body is over the size limit here",
+  ["check-error"] = "the request check failed, so the request is refused",
+}
+
+-- What to do about a rule tripped, given the route's modes: "refuse", "warn" or nil.
+function M.decide(why, modes)
+  local fam = M.FAMILY[why]
+  if fam == "always" or fam == nil then return "refuse" end
+  local mode = modes[fam] or "enforce"
+  if mode == "enforce" then return "refuse" end
+  if mode == "log" then return "warn" end
+  return nil
+end
+
+function M.refusal_body(why)
+  return '{"type":"error","error":{"type":"invalid_request_error","message":"airlock-envoy: '
+    .. (M.MSG[why] or M.MSG["check-error"]) .. ' (' .. why .. ')"}}'
+end
+
+-- ---- the filter ----------------------------------------------------------------------------
+
+-- A run of the check: why, what (plain), and the warnings; or a refusal.
+-- (Handles go stale when h:body() waits for the body: take them after it.)
+local function check_request(h)
+  local headers = h:headers()
+  -- The route's settings, read before body(), which yields.
+  local meta = h:metadata()
+  local host = meta:get("host") or ""
+  local modes = { paths = meta:get("paths") or "enforce", content = meta:get("content") or "enforce" }
+  local method = headers:get(":method") or ""
+  local path = headers:get(":path") or ""
+  local enc = lower(headers:get("content-encoding") or "")
+  local warns = {}
+  local function rule(why, what)  -- true: stop here, refused
+    local d = M.decide(why, modes)
+    if d == "refuse" then return { why = why, what = what } end
+    if d == "warn" then warns[#warns + 1] = why end
+    return nil
+  end
+  local out = { warns = warns }
+
+  local q = match(path, "%?(.*)$")
+  local keys = {}
+  if q then
+    for kv in string.gmatch(q, "[^&]+") do
+      if #keys < 16 then keys[#keys + 1] = M.plain(lower(match(kv, "^[^=]*"))) end
+    end
+  end
+  out.query_keys = table.concat(keys, "&")
+  local bare = match(path, "^[^?]*")
+
+  local r
+  if not M.path_known(host, method, path) then
+    r = rule("unknown-path"); if r then out.refuse = r return out end
+  end
+  if modes.content == "off" then return out end
+  if find(bare, "^/api/web/domain_info") then
+    r = rule("domain-check"); if r then out.refuse = r return out end
+  end
+  local read = method == "GET" or method == "HEAD" or method == "OPTIONS"
+  if not read and enc ~= "" and enc ~= "identity" then
+    r = rule("encoded-body"); if r then out.refuse = r end
+    return out   -- a body that can't be read isn't read
+  end
+  local body = h:body()
+  if body == nil or body:length() == 0 then return out end
+  if read then r = rule("body-on-read"); if r then out.refuse = r end return out end
+  if body:length() > M.MAX_BODY then r = rule("too-large"); if r then out.refuse = r end return out end
+  local okp, ctx = pcall(M.check_body, body:getBytes(0, body:length()))
+  if not okp then r = rule("unreadable-body"); if r then out.refuse = r end return out end
+  if ctx.why and find(bare, "^/v1/code/sessions/[%w_%-]+/worker/events$") then
+    out.exempt = "remote-control-events:" .. ctx.why
+    ctx.why = nil
+  end
+  local shown = {}
+  for k, ty in ipairs(ctx.types) do if k <= 32 then shown[#shown + 1] = M.plain(lower(ty)) end end
+  out.tool_count, out.typed_tools = ctx.count, table.concat(shown, ",")
+  if ctx.why then
+    r = rule(ctx.why, M.plain(lower(ctx.what or ""))); if r then out.refuse = r end
+  end
+  return out
+end
+M.check_request = check_request
+
+local function refuse(h, why, what)
+  local dm = h:streamInfo():dynamicMetadata()
+  dm:set(NS, "refused", why)
+  if what then dm:set(NS, "refused_type", what) end
+  h:respond({ [":status"] = "400", ["content-type"] = "application/json", ["x-airlock-envoy"] = "refused" },
+    M.refusal_body(why))
+end
+
+function envoy_on_request(h)
+  local ok, out = pcall(check_request, h)
+  if not ok then return refuse(h, "check-error") end
+  local okm = pcall(function()
+    local dm = h:streamInfo():dynamicMetadata()
+    if out.query_keys and out.query_keys ~= "" then dm:set(NS, "query_keys", out.query_keys) end
+    if #out.warns > 0 then dm:set(NS, "would_refuse", table.concat(out.warns, ",")) end
+    if out.exempt then dm:set(NS, "exempt", out.exempt) end
+    if out.tool_count then dm:set(NS, "tool_count", out.tool_count) end
+    if out.typed_tools and out.typed_tools ~= "" then dm:set(NS, "typed_tools", out.typed_tools) end
+  end)
+  if not okm then return refuse(h, "check-error") end
+  if out.refuse then return refuse(h, out.refuse.why, out.refuse.what) end
+end
+
+-- Token counts from the response's usage, read as the chunks pass (a streamed answer keeps
+-- streaming). The last value of each wins: message_delta carries the final counts. Model text
+-- can't fake a key: inside a JSON string its quotes are escaped, and the pattern wants a bare
+-- quote right after the name. Only on api.anthropic.com (the route's metadata says), and only
+-- once the decompressors have unpacked the answer.
+function M.scan_usage(chunks, found)
+  local tail = ""
+  for _, s in ipairs(chunks) do
+    s = tail .. s
+    for k, v in string.gmatch(s, '"([%a_]+_tokens)"%s*:%s*(%d+)') do found[k] = tonumber(v) end
+    tail = sub(s, -96)
+  end
+  return found
+end
+
+function envoy_on_response(h)
+  if h:metadata():get("usage") ~= "yes" then return end
+  local ct = h:headers():get("content-type") or ""
+  local enc = h:headers():get("content-encoding") or ""
+  if enc ~= "" and enc ~= "identity" then return end
+  if not (find(ct, "text/event-stream", 1, true) or find(ct, "application/json", 1, true)) then return end
+  local found, tail = {}, ""
+  for chunk in h:bodyChunks() do
+    local s = tail .. chunk:getBytes(0, chunk:length())
+    for k, v in string.gmatch(s, '"([%a_]+_tokens)"%s*:%s*(%d+)') do found[k] = tonumber(v) end
+    tail = sub(s, -96)
+  end
+  local dm = h:streamInfo():dynamicMetadata()
+  for _, k in ipairs({ "input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens" }) do
+    if found[k] ~= nil then dm:set(NS, k, found[k]) end
+  end
+end
+
+return M

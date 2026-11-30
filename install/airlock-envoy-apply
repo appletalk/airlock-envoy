@@ -127,6 +127,7 @@ declare -A DESTS=() INCLUDED_BY=() IN_ALL=() BUILT=() WEB=()
 declare -A HDESTS=() HTTP_RULES=() HTTP_CRED=() HTTP_PORT=() HTTP_HOST=() HTTP_PROJECTS=() HTTP_CA=() HTTP_REPOS=() HTTP_RREPOS=() HTTP_PROTECT=() HTTP_SOCK=()
 declare -A HTTP_ENDPOINTS=() HTTP_TOOLS=() HTTP_DTOOLS=()
 declare -A CLIENT=() CLIENT_AT=() CLIENT_UID=()
+declare -A INTERCEPT=() IC_PATHS=() IC_CONTENT=() IC_AT=()   # intercept lines, per listener
 LISTENERS=() ALL=() INTERNAL_NAMES=() INTERNAL_NETS=() HTTP_HOSTS=() LOG_JOURNAL=off
 SOCKETS=()   # the listeners with a client, in file order: each gets a box socket
 PRESETS="any forgejo git git-read github-api github-issues kubernetes-read mcp victoria-logs victoria-metrics"
@@ -224,6 +225,7 @@ parse() {  # parse <source label>, text on stdin
         [ "${#words[@]}" = 2 ] && [[ "${words[1]}" =~ ^(on|off)$ ]] || die "$src:$n: want: log-journal on|off"
         LOG_JOURNAL=${words[1]}; continue ;;
       http) parse_http "$src:$n" "${words[@]:1}"; continue ;;
+      intercept) parse_intercept "$src:$n" "${words[@]:1}"; continue ;;
       client)
         [ "${#words[@]}" = 3 ] || die "$src:$n: want: client <listener> <user>"
         [[ "${words[1]}" =~ ^[a-z][a-z0-9-]{0,31}$ ]] || die "$src:$n: bad listener name '${words[1]}'"
@@ -293,6 +295,42 @@ parse() {  # parse <source label>, text on stdin
         [ "${d%:*}" != "$h" ] || die "$src: listener $l lists $h both as http://$k and as $d; use one"
       done
     done
+  done
+}
+
+# intercept <listener> anthropic prepare|on [paths off|log|enforce] [content off|log|enforce]:
+# decrypt that listener's tunnels to the built-in anthropic hosts (airlock-envoy-ca mints the
+# certificates). prepare publishes the CA beside the listener's socket
+# (/run/airlock-envoy/<user>/<listener>.ca.crt, for the box launcher) and changes nothing else;
+# on also routes the listener's CONNECTs to those hosts into intercepting listeners: Envoy ends
+# the box's TLS, reads and checks each request, and makes its own verified TLS connection
+# upstream. No line: the plain tunnel, as before. Turning it on: prepare, restart that user's
+# boxes (they trust the CA from their start), then on; off is the reverse.
+# Two families of rules, each off, log (a request a rule would refuse passes, its log line says
+# which rule) or enforce (refused with 400, logged): paths, the endpoints Claude Code uses
+# (default log), and content, what the API would fetch or reach on the box's behalf (server-side
+# web tools, MCP servers, URL sources, the web domain check; default enforce). A request that
+# can't be read (compressed, not JSON, a body on a read) is part of content: what can't be read
+# can't be checked.
+parse_intercept() {  # parse_intercept <where> <words...>
+  local where=$1 l w v; shift
+  [ $# -ge 3 ] || die "$where: want: intercept <listener> anthropic prepare|on [paths off|log|enforce] [content off|log|enforce]"
+  l=$1
+  [[ "$l" =~ ^[a-z][a-z0-9-]{0,31}$ ]] || die "$where: bad listener name '$l'"
+  [ "$2" = anthropic ] || die "$where: only the built-in anthropic hosts can be intercepted (intercept $l anthropic ...)"
+  [[ "$3" =~ ^(prepare|on)$ ]] || die "$where: want prepare or on, not '$3' (no intercept line: the plain tunnel)"
+  [ -z "${INTERCEPT[$l]:-}" ] || die "$where: listener $l has an intercept line already (${IC_AT[$l]})"
+  INTERCEPT[$l]=$3 IC_PATHS[$l]=log IC_CONTENT[$l]=enforce IC_AT[$l]=$where
+  shift 3
+  local -A given=()
+  while [ $# -gt 0 ]; do
+    w=$1 v=${2:-}
+    [[ "$w" =~ ^(paths|content)$ ]] || die "$where: unknown word '$w' (paths or content)"
+    [ -z "${given[$w]:-}" ] || die "$where: $w given twice"
+    [[ "$v" =~ ^(off|log|enforce)$ ]] || die "$where: $w wants off, log or enforce"
+    given[$w]=1
+    if [ "$w" = paths ]; then IC_PATHS[$l]=$v; else IC_CONTENT[$l]=$v; fi
+    shift 2
   done
 }
 
@@ -707,6 +745,19 @@ check_clients() {
   done
 }
 check_clients
+# An intercept line names a listener with a socket of its own that reaches both anthropic hosts
+# directly (an @anthropic, say). Every one of them: the hosts the certificates are for.
+check_intercept() {
+  local l d
+  for l in "${!INTERCEPT[@]}"; do
+    [ -n "${DESTS[$l]+x}" ] || die "${IC_AT[$l]}: intercept for '$l', which is not a listener in this file"
+    [ -n "${CLIENT[$l]:-}" ] || die "${IC_AT[$l]}: listener $l has no client (no socket): intercept a listener boxes connect to"
+    for d in ${BUILTIN#anthropic }; do
+      [[ " ${DESTS[$l]} " == *" $d "* ]] || die "${IC_AT[$l]}: listener $l doesn't reach $d (give it @anthropic): nothing to intercept"
+    done
+  done
+}
+check_intercept
 in_sockets() { [ -n "${CLIENT[$1]:-}" ]; }
 # The destinations some socket reaches: only those get an internal listener and an upstream.
 USED=()
