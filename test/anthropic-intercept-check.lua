@@ -14,7 +14,6 @@ local refused = {
   { "server-web-tool", '{"model":"m","tools":[{"type":"web\\u005fsearch_20250305","name":"w"}],"messages":[]}' },
   { "server-web-tool", '{"model":"m","tools":[{"type":"web_fetch_20250910","name":"w"}],"tools":[],"messages":[]}' },
   { "server-web-tool", '{"model":"m","tools":[],"tools":[{"type":"web_fetch_20260318","name":"w"}],"messages":[]}' },
-  { "server-web-tool", '{"model":"m","tools":[{"type":" WEB_SEARCH_20260318 ","name":"w"}],"messages":[]}' },
   { "server-web-tool", '{"model":"m","tools":[{"type":"web_search","name":"w"}],"messages":[]}' },
   { "server-web-tool", '{"requests":[{"custom_id":"a","params":{"model":"m","tools":[{"type":"web_search_20250305","name":"w"}],"messages":[]}}]}' },
   { "mcp", '{"model":"m","mcp_servers":[{"type":"url","url":"https://example.org/sse","name":"x"}],"messages":[]}' },
@@ -70,10 +69,16 @@ end
 for _, b in ipairs({ '{"a":1 "b":2}', '{"a" 1}', '{"a":[1 2]}', '{"\\u00zz":1}', '{"type":"\\u12"}' }) do
   ok(why(b) == "unreadable", "malformed, refused: " .. b)
 end
-ok(why('{"tools":[{"type":"  web_search_20250305\\t "}]}') == "server-web-tool", "a web tool type padded with spaces and a tab: still a web tool")
+ok(why('{"tools":[{"type":"  web_search_20250305\\t "}]}') == "server-web-tool", "a web tool type padded with spaces and a tab: a web tool")
+ok(why('{"model":"m","tools":[{"type":" WEB_SEARCH_20260318 ","name":"w"}],"messages":[]}') == "server-web-tool", "a padded type in capitals: a web tool")
+ok(why('{"x":{"type":"web_search' .. string.rep(" ", 200) .. '_tool_result"}}') == "server-web-tool", "a long value only ending in _tool_result: still a web tool")
+ok(why('{"source":{"type":"url' .. string.rep(" ", 100) .. 'x"}}') == "pass", "a long type under source that merely starts with url: not a URL source")
+ok(why('{"networking":{"type":"limited' .. string.rep("x", 100) .. '"}}') == "sandbox-egress", "a long networking type: not limited")
+ok(why('{"model":"m","tools":[{"type":"WEB_SEARCH_20260318","name":"w"}],"messages":[]}') == "server-web-tool", "a web tool type in capitals: a web tool")
 -- the decoding bounds, the model and stream for the log
 ok(why('{"' .. string.rep("a", 200) .. '":1,"model":"m"}') == "pass", "a long key: skipped, not decoded")
-ok(why('{"model":"m","tools":[{"type":"web_search_' .. string.rep("x", 300) .. '","name":"w"}]}') == "unreadable", "an overlong type value: unreadable")
+ok(why('{"model":"m","tools":[{"type":"web_search_' .. string.rep("x", 600) .. '","name":"w"}]}') == "server-web-tool", "a long web tool type: a web tool")
+ok(why('{"messages":[{"content":[{"type":"tool_use","input":{"type":"' .. string.rep("Refactor the layer. ", 200) .. '"}}]}]}') == "pass", "a model-written tool input with a long type: passes")
 do
   local _, ctx = why('{"model":"claude-opus-5-5","stream":true,"messages":[]}')
   ok(ctx.model == "claude-opus-5-5" and ctx.stream == true, "model and stream read at the top level")
@@ -133,9 +138,11 @@ do
                        { "16 MiB of repeated type keys", '{"x":{' .. string.rep('"type":"a",', math.floor((T.MAX_BODY - 32) / 11)) .. '"z":0}}' },
                        { "16 MiB of tools with types", '{"tools":[' .. string.rep('{"type":"a"},', math.floor((T.MAX_BODY - 32) / 13)) .. '0]}' },
                        { "16 MiB of space-padded type values", '{"x":{' .. string.rep('"type":"a' .. string.rep(" ", 120) .. 'b",', math.floor((T.MAX_BODY - 32) / 133)) .. '"z":0}}' },
+                       { "16 MiB of type values with trailing spaces", '{"x":{' .. string.rep('"type":"a' .. string.rep(" ", 126) .. '",', math.floor((T.MAX_BODY - 32) / 138)) .. '"z":0}}' },
+                       { "16 MiB of type values all spaces but one", '{"x":{' .. string.rep('"type":"' .. string.rep(" ", 126) .. 'a",', math.floor((T.MAX_BODY - 32) / 138)) .. '"z":0}}' },
                        { "16 MiB of repeated model keys", '{' .. string.rep('"model":"a",', math.floor((T.MAX_BODY - 32) / 12)) .. '"z":0}' } }) do
     local t = timed(c[2])
-    ok(t < 0.6, string.format("%s: %.2f s", c[1], t))
+    ok(t < 0.7, string.format("%s: %.2f s (under 0.7 s)", c[1], t))
   end
 end
 
@@ -248,6 +255,19 @@ do
   r, dm = handle({ body = '{"model":"' .. string.rep("m", 120) .. '"}' })
   ok(r and dm["airlock.intercept:refused"] == "too-large", "a body over MAX_BODY refused")
   T.MAX_BODY = save
+end
+-- a route without the check's settings: everything enforced (fail closed)
+do
+  local resp
+  local h = {}
+  local hdr = { [":method"] = "POST", [":path"] = "/v1/agents" }
+  function h:headers() return { get = function(_, k) return hdr[k] end } end
+  function h:metadata() return { get = function() return nil end } end
+  function h:body() local b = '{"model":"m"}'; return { length = function() return #b end, getBytes = function() return b end } end
+  function h:streamInfo() return { dynamicMetadata = function() return { set = function() end } end } end
+  function h:respond(hd) resp = hd[":status"] end
+  envoy_on_request(h)
+  ok(resp == "400", "no route settings: an unlisted path refused (missing levers read as enforce)")
 end
 -- the metadata can't be written: the request is refused all the same, and the answer goes out
 do

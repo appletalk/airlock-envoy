@@ -82,7 +82,8 @@ mdwe=(python3 -I "$repo/test/mdwe-exec.py") under="under MemoryDenyWriteExecute"
 if [ "$rc" = 3 ] && [ "${REQUIRE_MDWE:-}" != 1 ]; then
   echo "skip MemoryDenyWriteExecute: the kernel lacks PR_SET_MDWE (Linux 6.3+); Envoy runs without it"; mdwe=() under="WITHOUT MemoryDenyWriteExecute"
 elif [ "$rc" != 0 ]; then fail "test/mdwe-exec.py true: exit $rc"; mdwe=(); fi
-"${mdwe[@]}" envoy -c envoy.yaml --concurrency 1 --disable-hot-restart -l warning > envoy.log 2>&1 & envoy_pid=$!; pids+=("$envoy_pid")
+# WORKERS=<n> runs it with n workers (default 1; production has one per CPU).
+"${mdwe[@]}" envoy -c envoy.yaml --concurrency "${WORKERS:-1}" --disable-hot-restart -l warning > envoy.log 2>&1 & envoy_pid=$!; pids+=("$envoy_pid")
 "${mdwe[@]}" envoy -c envoy-web.yaml --concurrency 1 --disable-hot-restart --base-id 7 -l warning > envoy-web.log 2>&1 & pids+=($!)
 for _ in $(seq 100); do [ -S a.sock ] && [ -S e.sock ] && [ -S p.sock ] && [ -S w.sock ] && [ -S web/w.sock ] && break; sleep 0.1; done
 [ -S a.sock ] || { echo "FAIL Envoy did not start:"; tail -20 envoy.log; exit 1; }
@@ -254,6 +255,32 @@ if command -v node >/dev/null; then
   [ "$c" = 200 ] && [ "$(jq -r .protocol vresp)" = 1.1 ] && ok "a box offering HTTP/2 is answered in HTTP/1.1 (one request per connection), upstream likewise; the call passes" || fail "HTTP/2 offered: $c $(cat vresp)"
 else
   echo "skip HTTP/2 end to end: no node"
+fi
+
+# 8g. LOAD=<rounds>: sustained load, as a box might: three intercepting listeners (a, e, w), 16
+# connections each, valid 15 MiB requests, that many rounds; Envoy's memory at its peak and when idle
+# after (with WORKERS=<CPUs> this is production's shape). Reported, and Envoy must stay under
+# its unit's MemoryMax (4 GiB).
+if [ -n "${LOAD:-}" ]; then
+  python3 -I -c 'import json; print(json.dumps({"model":"claude-test","messages":[{"role":"user","content":"x" * (15 << 20)}]}))' > load.json
+  ( while kill -0 "$envoy_pid" 2>/dev/null; do awk '/VmRSS/ { print $2 }' "/proc/$envoy_pid/status"; sleep 0.2; done > load-rss.txt ) & sampler=$!
+  lfail=0
+  for _ in $(seq "$LOAD"); do   # LOAD=<rounds>
+    lp=()
+    for px in $PXA $PXE $PXW; do
+      for _ in $(seq 16); do
+        cx "$px" -o /dev/null -w '%{http_code}\n' -H 'content-type: application/json' --data-binary @load.json https://api.anthropic.com/v1/messages >> load-codes.txt & lp+=($!)
+      done
+    done
+    wait "${lp[@]}" 2>/dev/null
+  done
+  sleep 3
+  kill "$sampler" 2>/dev/null; wait "$sampler" 2>/dev/null
+  idle=$(awk '/VmRSS/ { print $2 }' "/proc/$envoy_pid/status"); lpeak=$(sort -n load-rss.txt | tail -1)
+  lfail=$(grep -vc '^200$' load-codes.txt)
+  [ "$lpeak" -lt 4194304 ] && kill -0 "$envoy_pid" 2>/dev/null \
+    && ok "load (${WORKERS:-1} workers, 3 listeners x 16 x $LOAD rounds of 15 MiB): peak RSS $((lpeak / 1024)) MiB, idle after $((idle / 1024)) MiB, $lfail of $(wc -l < load-codes.txt) not 200" \
+    || fail "load: peak $lpeak kB, idle $idle kB, $lfail failed"
 fi
 
 # 9. The log (Envoy's file log is buffered: wait for the last request's line).

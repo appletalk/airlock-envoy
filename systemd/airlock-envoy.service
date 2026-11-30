@@ -79,8 +79,10 @@ SystemCallFilter=mincore
 SystemCallFilter=~@privileged @resources
 LimitCORE=0
 # A backstop for the host: Envoy runs in tens of megabytes; interception holds requests for its
-# check, at most 256 MiB per intercepting listener (airlock-envoy-apply, ICEPT_CONNS). Past this
-# the kernel ends Envoy and systemd starts it again (Restart=on-failure): the host is never at risk.
+# check (16 MiB each, 16 connections per listener, and the check's copies per worker thread:
+# three listeners at their cap measured 1.9 GiB with 20 threads; see the README's Interception).
+# Past this the kernel ends Envoy and systemd starts it again (Restart=on-failure): the host is
+# never at risk, but every box's egress drops while Envoy restarts.
 MemoryMax=4G
 LimitNOFILE=65536
 MemorySwapMax=0

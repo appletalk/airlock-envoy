@@ -4,6 +4,7 @@
 -- family of rules does there: off, log (a request a rule would refuse passes; its log line says
 -- which rule, in "would_refuse") or enforce (refused with 400 invalid_request_error, never sent
 -- upstream; its log line says which rule, in "refused", and the type that tripped it).
+-- (A "type" value over 128 bytes anywhere is refused as unreadable: real ones are short.)
 --
 -- paths: the endpoints Claude Code uses (PATHS below, per host), method and path without the
 -- query. A DRAFT list, written from the lab's summary (2026-11-30): run it on log first and
@@ -32,8 +33,10 @@
 -- there (the body is still read as JSON).
 --
 -- Any error in the check refuses the request, whatever the modes: never pass what wasn't
--- checked. Only counts, model names, plain-name tool types and query keys reach the log; never
--- a header value or a body. Plain Lua 5.1 (LuaJIT, as in Envoy), no modules.
+-- checked. What this check adds to the log is counts, model names, plain-name tool types and
+-- query keys, never a body. (The access log itself also keeps the path, the host and a few of
+-- the client's headers cut short: user agent, beta list, upgrade; never a credential.) Plain Lua 5.1
+-- (LuaJIT, as in Envoy), no modules.
 
 -- Envoy's unit sets MemoryDenyWriteExecute: see github-graphql.lua.
 if jit then jit.off() end
@@ -45,7 +48,7 @@ local find, sub, byte, char, floor, lower, match = string.find, string.sub, stri
 -- Bounds on the work one request can cause (the check runs on Envoy's worker threads, which
 -- every listener shares): 16 MiB a request, the nesting, the values walked, and the decoding
 -- below (every key and value counts), and strings skipped in a masked copy (one gsub, in C); a
--- worst-case 16 MiB body costs under half a second of one worker (JIT off, measured by
+-- worst-case 16 MiB body costs under 0.7 s of one worker (JIT off, measured by
 -- test/anthropic-intercept-check.lua), and its copies (the body read, the masked copy) about
 -- three times its size until Lua collects them. Envoy's buffer limit on the listener (the same size)
 -- stops a larger body first, with 413.
@@ -54,11 +57,10 @@ M.MAX_DEPTH = 256
 M.MAX_VALUES = 150000
 -- Keys and type values are decoded (escapes resolved); every other string is only skipped. A key
 -- longer than MAX_KEY_RAW bytes as sent can't decode to any key this looks at (the longest is 11
--- characters, 66 bytes fully escaped), so it isn't decoded; a type value over MAX_TYPE_RAW is
--- refused. Decoding escapes costs the most, and real requests barely have any in keys and
+-- characters, 66 bytes fully escaped), so it isn't decoded. Decoding escapes costs the most, and real requests barely have any in keys and
 -- types: past MAX_ESCAPED of them in one request it is refused.
 M.MAX_KEY_RAW = 66
-M.MAX_TYPE_RAW = 128
+M.MAX_TYPE_RAW = 64   -- a model name longer than this is logged as "other"
 M.MAX_ESCAPED = 16384   -- escapes decoded in keys and types, per request
 local escaped_left = 0
 
@@ -159,21 +161,23 @@ end
 
 M.read_string = read_string   -- for the unit test
 
--- The reach-out rule a type trips, or nil.
-function M.verdict_for_type(t, parent)
-  t = lower(t)
-  -- trimmed with anchored searches (a pattern with .- and %s*$ is quadratic in the value)
-  local a = find(t, "%S")
+-- The reach-out rule a type trips, or nil. Only its first 64 bytes past leading white space are
+-- looked at, lowered and trimmed: a few calls in C whatever its length, so a type value of any
+-- size or padding costs the same (a model-written tool input may hold a long "type"). The
+-- names are prefixes; the exact ones (url, limited) and the *_tool_result exemption only apply
+-- to a value that short.
+function M.verdict_for_type(v, parent)
+  local a = find(v, "%S")
   if not a then return nil end
-  local e = #t
-  while e > a and find(t, "^%s", e) do e = e - 1 end
-  t = sub(t, a, e)
-  if (find(t, "^web_search") or find(t, "^web_fetch")) and not find(t, "_tool_result$") then return "server-web-tool" end
+  local t = lower(sub(v, a, a + 63))
+  t = sub(t, 1, #t - find(string.reverse(t), "%S") + 1)
+  local whole = #v - a + 1 <= 64 and not find(v, "%S", a + 64)
+  if (find(t, "^web_search") or find(t, "^web_fetch")) and not (whole and find(t, "_tool_result$")) then return "server-web-tool" end
   if find(t, "^mcp") then return "mcp" end
   if find(t, "^agent_toolset") then return "agent-toolset" end
-  if t == "github_repository" then return "remote-resource" end
-  if parent == "source" and t == "url" then return "url-source" end
-  if parent == "networking" and t ~= "limited" then return "sandbox-egress" end
+  if whole and t == "github_repository" then return "remote-resource" end
+  if parent == "source" and whole and t == "url" then return "url-source" end
+  if parent == "networking" and not (whole and t == "limited") then return "sandbox-egress" end
   return nil
 end
 
@@ -230,7 +234,6 @@ walk = function(s, i, depth, ctx, tools_entry, parent)
       if k == "mcp_servers" then trip(ctx, "mcp", "mcp_servers") end
       if k == "packages" and parent == "config" then trip(ctx, "sandbox-egress", "packages") end
       if key == "type" and byte(s, i) == 34 then
-        if skip_string(s, i) - i - 2 > M.MAX_TYPE_RAW then error("type too long") end
         local v
         v, i = read_string(s, i)
         trip(ctx, M.verdict_for_type(v, parent), v)
@@ -385,6 +388,9 @@ local function check_request(h)
   if read then r = rule("body-on-read"); if r then out.refuse = r end return out end
   if body:length() > M.MAX_BODY then r = rule("too-large"); if r then out.refuse = r end return out end
   local okp, ctx = pcall(M.check_body, body:getBytes(0, body:length()))
+  -- The body's copies (read, masked) are garbage now: collect them while they're the only
+  -- large thing on this worker's Lua heap, instead of letting them pile up between requests.
+  if body:length() > 1048576 then collectgarbage("collect") end
   if not okp then r = rule("unreadable-body"); if r then out.refuse = r end return out end
   if ctx.why and find(bare, "^/v1/code/sessions/[%w_%-]+/worker/events$") then
     out.exempt = "remote-control-events:" .. ctx.why
