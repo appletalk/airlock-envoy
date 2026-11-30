@@ -17,6 +17,9 @@
 #   airlock-envoy-apply --stop           as root: cut all box egress and keep it cut, across
 #                                        applies and reboots (the kill switch)
 #   airlock-envoy-apply --start          as root: lift it, apply, and start everything
+#   airlock-envoy-apply --publish-ca     as root: copy the interception CA (airlock-envoy-ca) beside
+#                                        the socket of each listener with an intercept line, and
+#                                        nothing else (airlock-envoy-ca rotate runs it)
 #   airlock-envoy-apply --status         Envoy, the web Envoy, the kill switch and each box socket
 #                                        and its user (any user; as root also whether the site
 #                                        file is applied)
@@ -83,7 +86,7 @@ die() { echo "airlock-envoy-apply: $*" >&2; exit 1; }
 mode=apply yes=0 start=0 clients_of=
 while [ $# -gt 0 ]; do
   case "$1" in
-    --check|--list|--render|--render-web|--render-web-dropin|--render-mint|--stop|--status) mode=${1#--} ;;
+    --check|--list|--render|--render-web|--render-web-dropin|--render-mint|--stop|--status|--publish-ca) mode=${1#--} ;;
     --clients|--render-socket-dropin)
                [ $# -ge 2 ] || { echo "airlock-envoy-apply: $1 needs a listener name" >&2; exit 1; }
                mode=${1#--} clients_of=$2; shift ;;
@@ -857,6 +860,7 @@ any_web() { [ -n "$(web_listeners)" ]; }   # web for some socket (a definition a
 # Listener $1's client manifest. Only names the parser already validated go in, so a reader
 # can hold every line to the same strict form.
 CLIENTS_ETC=$ETC/clients
+INTERCEPT_DIR=$ETC/intercept   # airlock-envoy-ca's certificates
 render_clients() {
   local d
   echo "# airlock-envoy: the plain-HTTP hosts of listener $1, for the box's clients: http://<host>/"
@@ -1831,8 +1835,8 @@ bytes_out: "%BYTES_SENT%"
 duration_ms: "%DURATION%"
 EOF
 }
-log_entries() {
-  local ind=$1 lpath=$2 anchor=$3 fields=$4 kind f sfx
+log_entries() {  # [5th: req_without_query, the formatter extension %REQ_WITHOUT_QUERY% needs]
+  local ind=$1 lpath=$2 anchor=$3 fields=$4 fmt=${5:-} kind f sfx
   for kind in file stdout; do
     [ "$kind" = file ] || [ "$LOG_JOURNAL" = on ] || continue
     if [ -n "$anchor" ]; then
@@ -1847,8 +1851,270 @@ log_entries() {
     else
       printf '%s    "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog\n' "$ind"
     fi
-    printf '%s    log_format:\n%s      json_format:\n' "$ind" "$ind"
+    printf '%s    log_format:\n' "$ind"
+    [ "$fmt" != req_without_query ] || printf '%s      formatters:\n%s      - name: envoy.formatter.req_without_query\n%s        typed_config: { "@type": type.googleapis.com/envoy.extensions.formatter.req_without_query.v3.ReqWithoutQuery }\n' "$ind" "$ind" "$ind"
+    printf '%s      json_format:\n' "$ind"
     while IFS= read -r f; do printf '%s        %s\n' "$ind" "$f"; done <<< "$fields"
+  done
+}
+# ---- interception (intercept <listener> anthropic on) -------------------------------------------
+# The intercepted hosts (the built-in anthropic group, port 443) and where airlock-envoy-ca keeps
+# their certificates: <host>.yaml, an SDS secret intercept-<host>, and ca.crt.
+ICEPT_HOSTS="${BUILTIN#anthropic }"
+ICEPT_HOSTS="${ICEPT_HOSTS//:443/}"
+ICEPT_MAX_BODY=67108864   # the Lua check's MAX_BODY: a request (the whole conversation) up to 64 MiB
+icept_on() { [ "${INTERCEPT[$1]:-}" = on ]; }
+icept_any() { local l; for l in "${SOCKETS[@]}"; do icept_on "$l" && return 0; done; return 1; }
+icept_host() { [[ " $ICEPT_HOSTS " == *" ${1%:443} "* ]] && [[ "$1" == *:443 ]]; }   # icept_host <dest>
+icept_lua_file() {  # the request check: next to this script in a checkout, else where install put it
+  local f; f="$(dirname "$(readlink -f "$0")")/anthropic-intercept.lua"
+  [ -r "$f" ] || f=/usr/local/share/airlock-envoy/anthropic-intercept.lua
+  printf '%s' "$f"
+}
+# One intercepted request, one line: who (the listener and its user), the tunnel's connection
+# (joins the CONNECT line), what was asked (path without its query: the keys only), what the
+# check said, and what came back. Never a credential header, a cookie or a body.
+icept_log_fields() {  # icept_log_fields <listener>
+  cat <<EOF
+time: "%START_TIME%"
+listener: "$1"
+user: "${CLIENT[$1]}"
+connection: "%FILTER_STATE(airlock.connection:PLAIN)%"
+kind: intercept
+host: "%REQ(:AUTHORITY)%"
+method: "%REQ(:METHOD)%"
+path: "%REQ_WITHOUT_QUERY(:PATH)%"
+query_keys: "%DYNAMIC_METADATA(airlock.intercept:query_keys)%"
+route: "%ROUTE_NAME%"
+status: "%RESPONSE_CODE%"
+flags: "%RESPONSE_FLAGS%"
+details: "%RESPONSE_CODE_DETAILS%"
+refused: "%DYNAMIC_METADATA(airlock.intercept:refused)%"
+refused_type: "%DYNAMIC_METADATA(airlock.intercept:refused_type)%"
+would_refuse: "%DYNAMIC_METADATA(airlock.intercept:would_refuse)%"
+exempt: "%DYNAMIC_METADATA(airlock.intercept:exempt)%"
+model: "%DYNAMIC_METADATA(anthropic:model)%"
+stream: "%DYNAMIC_METADATA(anthropic:stream)%"
+tool_count: "%DYNAMIC_METADATA(airlock.intercept:tool_count)%"
+typed_tools: "%DYNAMIC_METADATA(airlock.intercept:typed_tools)%"
+input_tokens: "%DYNAMIC_METADATA(airlock.intercept:input_tokens)%"
+output_tokens: "%DYNAMIC_METADATA(airlock.intercept:output_tokens)%"
+cache_read_tokens: "%DYNAMIC_METADATA(airlock.intercept:cache_read_input_tokens)%"
+cache_write_tokens: "%DYNAMIC_METADATA(airlock.intercept:cache_creation_input_tokens)%"
+protocol: "%PROTOCOL%"
+tls: "%DOWNSTREAM_TLS_VERSION%"
+upstream_tls: "%UPSTREAM_TLS_VERSION%"
+upstream_protocol: "%UPSTREAM_PROTOCOL%"
+upstream: "%UPSTREAM_HOST%"
+user_agent: "%REQ(USER-AGENT):128%"
+beta: "%REQ(ANTHROPIC-BETA):256%"
+upgrade: "%REQ(UPGRADE):32%"
+content_type: "%RESP(CONTENT-TYPE)%"
+content_encoding: "%RESP(CONTENT-ENCODING)%"
+request_id: "%RESP(REQUEST-ID)%"
+bytes_in: "%BYTES_RECEIVED%"
+bytes_out: "%BYTES_SENT%"
+duration_ms: "%DURATION%"
+first_byte_ms: "%RESPONSE_DURATION%"
+log_type: "%ACCESS_LOG_TYPE%"
+EOF
+}
+# The filters of an intercepting listener, the same on each (YAML anchor after the first): the
+# body's model and stream into metadata, the request check, the answers unpacked toward the box
+# (so the usage can be read; the request and the internet leg untouched), the router.
+icept_filters() {  # icept_filters <first: 1 or 0>
+  if [ "$1" = 0 ]; then echo "          http_filters: *icept_filters"; return; fi
+  local f; f="$(icept_lua_file)"
+  [ -r "$f" ] || die "intercept needs $f (install/install-service.sh installs it)"
+  cat <<'EOF'
+          http_filters: &icept_filters
+          # The request body's top-level model and stream, for the log (scalars only; the check
+          # below reads the rest).
+          - name: envoy.filters.http.json_to_metadata
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.json_to_metadata.v3.JsonToMetadata
+              request_rules:
+                rules:
+                - selectors: [{ key: model }]
+                  on_present: { metadata_namespace: anthropic, key: model, type: STRING }
+                - selectors: [{ key: stream }]
+                  on_present: { metadata_namespace: anthropic, key: stream, type: PROTOBUF_VALUE }
+          - name: anthropic-intercept
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.lua.v3.Lua
+              default_source_code:
+                inline_string: |
+EOF
+  sed 's/^/                  /' "$f"
+  local lib
+  for lib in gzip brotli; do
+    cat <<EOF
+          # Answers unpacked toward the box only: the request goes on as the box sent it, and
+          # with advertise_accept_encoding off its Accept-Encoding is left alone.
+          - name: decompress-$lib
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.decompressor.v3.Decompressor
+              decompressor_library:
+                name: $lib
+                typed_config:
+EOF
+    if [ "$lib" = gzip ]; then
+      echo '                  "@type": type.googleapis.com/envoy.extensions.compression.gzip.decompressor.v3.Gzip'
+      echo '                  window_bits: 15'
+    else
+      echo '                  "@type": type.googleapis.com/envoy.extensions.compression.brotli.decompressor.v3.Brotli'
+    fi
+    cat <<EOF
+              request_direction_config: { common_config: { enabled: { default_value: false, runtime_key: intercept.$lib.request } }, advertise_accept_encoding: false }
+              response_direction_config: { common_config: { enabled: { default_value: true, runtime_key: intercept.$lib.response } } }
+EOF
+  done
+  cat <<'EOF'
+          - name: envoy.filters.http.router
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+              suppress_envoy_headers: true
+EOF
+}
+# One internal listener per intercepting listener and host: Envoy ends the box's TLS with the
+# host's certificate from airlock-envoy-ca (an SDS file: a rotation is read within a second, no
+# restart), reads each request, and sends what passes on to the real host. Its own listener per
+# box listener, so its log lines and its rules are that listener's.
+icept_listeners() {
+  local l h first=1 id route_meta usage paths content
+  for l in "${SOCKETS[@]}"; do
+    icept_on "$l" || continue
+    for h in $ICEPT_HOSTS; do
+      id="icept-$l-$h"
+      paths=${IC_PATHS[$l]} content=${IC_CONTENT[$l]} usage=no
+      if [ "$h" = platform.claude.com ]; then content=off; else usage=yes; fi   # the OAuth exchange: its body is never read
+      route_meta="metadata: { filter_metadata: { anthropic-intercept: { host: \"$h\", paths: \"$paths\", content: \"$content\", usage: \"$usage\" } } }"
+      cat <<EOF
+  - name: "$id"
+    internal_listener: {}
+    per_connection_buffer_limit_bytes: $ICEPT_MAX_BODY
+    filter_chains:
+    - transport_socket:
+        name: envoy.transport_sockets.tls
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
+          common_tls_context:
+            alpn_protocols: ["h2", "http/1.1"]
+            # The box's leg: TLS 1.3, the post-quantum hybrid first, X25519 for a client without it.
+            tls_params: { tls_minimum_protocol_version: TLSv1_3, ecdh_curves: [X25519MLKEM768, X25519] }
+            tls_certificate_sds_secret_configs:
+            - name: "intercept-$h"
+              sds_config: { path_config_source: { path: "$INTERCEPT_DIR/$h.yaml", watched_directory: { path: "$INTERCEPT_DIR" } } }
+      filters:
+      - name: envoy.filters.network.http_connection_manager
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+          stat_prefix: "$id"
+          codec_type: AUTO
+          request_headers_timeout: 10s
+          # A streamed answer runs as long as it runs; the tunnel's own idle cut is an hour.
+          stream_idle_timeout: 3600s
+          request_timeout: 0s
+          common_http_protocol_options: { headers_with_underscores_action: REJECT_REQUEST }
+          generate_request_id: false
+          access_log:
+EOF
+      log_entries "          " "$log" "" "$(icept_log_fields "$l")" req_without_query
+      cat <<EOF
+          route_config:
+            name: "$id"
+            virtual_hosts:
+            - name: "$h"
+              domains: ["$h", "$h:443"]
+              routes:
+              # No upgrades: a WebSocket's frames would not be read (the lab saw none).
+              - name: no-upgrade
+                match: { prefix: "/", headers: [{ name: upgrade, present_match: true }] }
+                direct_response: { status: 400, body: { inline_string: "{\\"type\\":\\"error\\",\\"error\\":{\\"type\\":\\"invalid_request_error\\",\\"message\\":\\"airlock-envoy: upgrades are refused here\\"}}" } }
+EOF
+      if [ "$h" = platform.claude.com ]; then
+        cat <<EOF
+              # platform.claude.com is the OAuth exchange and nothing else.
+              - name: oauth
+                match: { prefix: "/v1/oauth/" }
+                route: { cluster: "icept-up-$h", timeout: 0s, idle_timeout: 3600s }
+                $route_meta
+              - name: deny-path
+                match: { prefix: "/" }
+                direct_response: { status: 400, body: { inline_string: "{\\"type\\":\\"error\\",\\"error\\":{\\"type\\":\\"invalid_request_error\\",\\"message\\":\\"airlock-envoy: platform.claude.com is open for /v1/oauth/ only here\\"}}" } }
+EOF
+      else
+        cat <<EOF
+              - name: api
+                match: { prefix: "/" }
+                route: { cluster: "icept-up-$h", timeout: 0s, idle_timeout: 3600s }
+                $route_meta
+EOF
+      fi
+      cat <<EOF
+            # Another Host in this tunnel (a site behind the same edge): refused.
+            - name: misdirected
+              domains: ["*"]
+              routes:
+              - name: misdirected
+                match: { prefix: "/" }
+                direct_response: { status: 421, body: { inline_string: "airlock-envoy: this tunnel is for $h only\\n" } }
+EOF
+      icept_filters "$first"
+      first=0
+    done
+  done
+}
+icept_clusters() {
+  local l h
+  for l in "${SOCKETS[@]}"; do
+    icept_on "$l" || continue
+    for h in $ICEPT_HOSTS; do
+      cat <<EOF
+  - name: "icept-$l-$h"
+    transport_socket:
+      name: envoy.transport_sockets.internal_upstream
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.transport_sockets.internal_upstream.v3.InternalUpstreamTransport
+        transport_socket:
+          name: envoy.transport_sockets.raw_buffer
+          typed_config: { "@type": type.googleapis.com/envoy.extensions.transport_sockets.raw_buffer.v3.RawBuffer }
+    load_assignment:
+      cluster_name: "icept-$l-$h"
+      endpoints: [{ lb_endpoints: [{ endpoint: { address: { envoy_internal_address: { server_listener_name: "icept-$l-$h" } } } }] }]
+EOF
+    done
+  done
+  icept_any || return 0
+  # The real hosts, for every intercepting listener: TLS 1.3 with X25519MLKEM768 only (both
+  # hosts negotiate it; a server without it fails the handshake instead of downgrading), the
+  # host's name verified against the system CAs, and the client's own protocol.
+  for h in $ICEPT_HOSTS; do
+    cat <<EOF
+  - name: "icept-up-$h"
+    type: LOGICAL_DNS
+    dns_lookup_family: V4_PREFERRED
+    connect_timeout: 10s
+    per_connection_buffer_limit_bytes: $ICEPT_MAX_BODY
+    typed_extension_protocol_options:
+      envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+        "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+        common_http_protocol_options: { idle_timeout: 300s }
+        use_downstream_protocol_config: { http_protocol_options: {}, http2_protocol_options: {} }
+    load_assignment:
+      cluster_name: "icept-up-$h"
+      endpoints: [{ lb_endpoints: [{ endpoint: { address: { socket_address: { address: "$h", port_value: 443 } } } }] }]
+    transport_socket:
+      name: envoy.transport_sockets.tls
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
+        sni: "$h"
+        common_tls_context:
+          tls_params: { tls_minimum_protocol_version: TLSv1_3, tls_maximum_protocol_version: TLSv1_3, ecdh_curves: [X25519MLKEM768] }
+          validation_context:
+            trusted_ca: { filename: /etc/ssl/certs/ca-certificates.crt }
+            match_typed_subject_alt_names: [{ san_type: DNS, matcher: { exact: "$h" } }]
+EOF
   done
 }
 render() { lua_checked render_config "$1"; }   # render <access log path>: the config, its Lua checked
@@ -1955,6 +2221,17 @@ EOF
 EOF
     for d in ${DESTS[$l]}; do
       k=$(key "$d")
+      if icept_on "$l" && icept_host "$d"; then
+        # Intercepted: this listener's own internal listener for the host reads the requests.
+        cat <<EOF
+              - name: "intercept-$k"
+                match:
+                  connect_matcher: {}
+                  headers: [{ name: ":authority", string_match: { exact: "$d" } }]
+                route: { cluster: "icept-$l-$k", timeout: 0s, upgrade_configs: [{ upgrade_type: CONNECT, connect_config: {} }] }
+EOF
+        continue
+      fi
       cat <<EOF
               - name: "allow-$k"
                 match:
@@ -2080,6 +2357,7 @@ EOF
   done
 
   ! any_protect || protect_listener
+  icept_listeners
   echo
   if [ ${#SOCKETS[@]} -gt 0 ]; then echo "  clusters:"; else echo "  clusters: []"; fi
   ! any_protect || cat <<'EOF'
@@ -2123,6 +2401,7 @@ EOF
 EOF
   done < <(web_listeners)
   http_clusters
+  icept_clusters
   echo "  # The real upstreams: names resolved by Envoy, or a fixed address."
   for d in "${USED[@]}"; do
     k=$(key "$d")
@@ -2314,6 +2593,39 @@ resolvers() {  # nameserver addresses in /etc/resolv.conf, all of them (Envoy's 
 # must still have the uid the apply saw, or the socket does not start: a deleted user's uid
 # given to someone else does not inherit the sockets.
 socket_dropin_path() { printf '/etc/systemd/system/airlock-envoy-proxy@%s.socket.d/client.conf' "$1"; }
+# The interception CA beside the socket (intercept prepare or on): copied in when the socket
+# starts (at boot), gone when it stops. Its own drop-in, written for every socket whether it
+# intercepts or not (the copy is skipped when /etc has none): client.conf changing restarts a
+# socket, this file never does.
+ca_dropin_path() { local f; f="$(socket_dropin_path "$1")"; printf '%s/ca.conf' "${f%/*}"; }
+render_ca_dropin() {
+  local l=$1 d="$SOCK_DIR/${CLIENT[$1]}"
+  cat <<EOF
+# Rendered by airlock-envoy-apply. Listener $l's interception CA, if it has one.
+[Socket]
+ExecStartPost=-/usr/bin/install -m 0644 -o root -g root $CLIENTS_ETC/$l.ca.crt $d/$l.ca.crt
+ExecStopPost=/usr/bin/rm -f $d/$l.ca.crt
+EOF
+}
+# publish_ca <listener>: its CA in /etc (and beside its socket, if that runs), or none.
+publish_ca() {
+  local l=$1 d="$SOCK_DIR/${CLIENT[$1]}"
+  if [ -n "${INTERCEPT[$l]:-}" ]; then
+    install -m 0644 -o root -g root "$INTERCEPT_DIR/ca.crt" "$CLIENTS_ETC/$l.ca.crt.new"
+    mv -f "$CLIENTS_ETC/$l.ca.crt.new" "$CLIENTS_ETC/$l.ca.crt"
+    if systemctl is-active --quiet "airlock-envoy-proxy@$l.socket" && [ -d "$d" ] && [ ! -L "$d" ]; then
+      install -m 0644 -o root -g root "$INTERCEPT_DIR/ca.crt" "$d/$l.ca.crt.new"
+      mv -f "$d/$l.ca.crt.new" "$d/$l.ca.crt"
+    fi
+  else
+    rm -f "$CLIENTS_ETC/$l.ca.crt" "$d/$l.ca.crt"
+  fi
+}
+icept_set_ready() {  # the certificates an intercept line needs, minted
+  local h
+  [ -f "$INTERCEPT_DIR/ca.crt" ] || return 1
+  for h in $ICEPT_HOSTS; do [ -f "$INTERCEPT_DIR/$h.yaml" ] || return 1; done
+}
 render_socket_dropin() {
   local l=$1 u=${CLIENT[$1]} uid=${CLIENT_UID[$1]} d acl
   d="$SOCK_DIR/$u"
@@ -2345,6 +2657,17 @@ case "$mode" in
   render-web) render_web "$WEB_LOG"; exit 0 ;;
   render-web-dropin) render_web_dropin; exit 0 ;;
   render-mint) mint_conf; exit 0 ;;
+  publish-ca)
+    lock
+    [ ${#INTERCEPT[@]} -gt 0 ] || { echo "==> No listener intercepts: nothing to publish"; exit 0; }
+    icept_set_ready || die "no interception certificates: sudo airlock-envoy-ca mint"
+    resolve_clients || exit 1
+    for l in "${SOCKETS[@]}"; do
+      [ -n "${INTERCEPT[$l]:-}" ] || continue
+      publish_ca "$l"
+      echo "==> Listener $l: CA published ($SOCK_DIR/${CLIENT[$l]}/$l.ca.crt); restart its boxes to use it"
+    done
+    exit 0 ;;
   render) render "$LOG"; exit 0 ;;
   status)
     echo "==> Listeners in $site_src (and built in): ${LISTENERS[*]}"
@@ -2421,6 +2744,9 @@ if [ "$(id -u)" = 0 ]; then
     [ -n "$c" ] || continue
     [ -f "$CA_DIR/$c.pem" ] || die "ca $c is not set: sudo airlock-envoy-cred ca $c < <PEM file> (nothing was changed)"
   done < <(cas_used)
+  if [ ${#INTERCEPT[@]} -gt 0 ]; then
+    icept_set_ready || die "intercept needs the interception certificates: sudo airlock-envoy-ca mint (nothing was changed)"
+  fi
   # GitHub App lines: each token's file exists before Envoy reads the config (locked for a pass
   # key, unavailable for a file key, until airlock-envoy-mint has minted it).
   mint_conf > "$work/mint.conf"
@@ -2710,6 +3036,16 @@ for l in "${SOCKETS[@]}"; do
   render_clients "$l" > "$work/$l.clients"
   inst "$work/$l.clients" "$CLIENTS_ETC/$l.clients"
 done
+# The interception CA of each listener with an intercept line, the same way (the running
+# sockets' copies below).
+for l in "${SOCKETS[@]}"; do
+  if [ -n "${INTERCEPT[$l]:-}" ]; then
+    install -m 0644 -o root -g root "$INTERCEPT_DIR/ca.crt" "$CLIENTS_ETC/$l.ca.crt.new"
+    mv -f "$CLIENTS_ETC/$l.ca.crt.new" "$CLIENTS_ETC/$l.ca.crt"
+  else
+    rm -f "$CLIENTS_ETC/$l.ca.crt"
+  fi
+done
 # Only now, so a config Envoy would not start with never lands in /etc as the site file.
 if [ "$from_elsewhere" = 1 ]; then printf '%s\n' "$site_text" > "$work/site.conf"; inst "$work/site.conf" "$ETC/site.conf"; fi
 
@@ -2723,6 +3059,14 @@ for l in "${SOCKETS[@]}"; do
   systemctl stop "airlock-envoy-proxy@$l.socket" "airlock-envoy-proxy@$l.service" 2>/dev/null || true
   install -d -m 0755 -o root -g root "${f%/*}"
   install -m 0644 -o root -g root "$work/$l.dropin" "$f.new" && mv -f "$f.new" "$f"
+  reload=1
+done
+for l in "${SOCKETS[@]}"; do
+  f="$(ca_dropin_path "$l")"
+  render_ca_dropin "$l" > "$work/$l.ca.conf"
+  if [ -f "$f" ] && same "$work/$l.ca.conf" "$f"; then continue; fi
+  install -d -m 0755 -o root -g root "${f%/*}"
+  install -m 0644 -o root -g root "$work/$l.ca.conf" "$f.new" && mv -f "$f.new" "$f"
   reload=1
 done
 # Listeners no longer in the site file (or now a definition only): their sockets go, so a box
@@ -2741,7 +3085,7 @@ for l in "${current[@]}"; do
   # A failed unit stays loaded (and would be "removed" again by every apply) until reset.
   systemctl reset-failed "airlock-envoy-proxy@$l.socket" "airlock-envoy-proxy@$l.service" 2>/dev/null || true
   f="$(socket_dropin_path "$l")"
-  if [ -e "$f" ]; then rm -f "$f"; rmdir "${f%/*}" 2>/dev/null || true; reload=1; fi
+  if [ -e "$f" ] || [ -e "${f%/*}/ca.conf" ]; then rm -f "$f" "${f%/*}/ca.conf"; rmdir "${f%/*}" 2>/dev/null || true; reload=1; fi
 done
 [ "$reload" = 0 ] || systemctl daemon-reload
 
@@ -2759,6 +3103,12 @@ for l in "${SOCKETS[@]}"; do
     d="$SOCK_DIR/${CLIENT[$l]}"
     install -m 0644 -o root -g root "$work/$l.clients" "$d/$l.clients.new"
     mv -f "$d/$l.clients.new" "$d/$l.clients"
+    if [ -n "${INTERCEPT[$l]:-}" ]; then
+      install -m 0644 -o root -g root "$INTERCEPT_DIR/ca.crt" "$d/$l.ca.crt.new"
+      mv -f "$d/$l.ca.crt.new" "$d/$l.ca.crt"
+    else
+      rm -f "$d/$l.ca.crt"
+    fi
   fi
 done
 # Whatever else is in the socket directories goes: sockets and manifests of listeners that are
@@ -2771,15 +3121,20 @@ done
 for d in "$SOCK_DIR"/*/; do
   d=${d%/}; u=${d##*/}
   [ ! -L "$d" ] || continue
-  for f in "$d"/*.sock "$d"/*.clients "$d"/*.clients.new; do
-    l=${f##*/}; l=${l%.new}; l=${l%.clients}; l=${l%.sock}
+  for f in "$d"/*.sock "$d"/*.clients "$d"/*.clients.new "$d"/*.ca.crt "$d"/*.ca.crt.new; do
+    l=${f##*/}; l=${l%.new}; l=${l%.clients}; l=${l%.sock}; l=${l%.ca.crt}
     [ -n "${keep[$l]:-}" ] && [ "${CLIENT[$l]}" = "$u" ] || rm -f "$f"
+    [[ "$f" != *.ca.crt ]] || [ -n "${INTERCEPT[$l]:-}" ] || rm -f "$f"
   done
   rmdir "$d" 2>/dev/null || true   # only once empty: a user with no listener left
 done
 for f in "$CLIENTS_ETC"/*.clients; do
   l=${f##*/}; l=${l%.clients}
   [ -n "${keep[$l]:-}" ] || rm -f "$f"
+done
+for f in "$CLIENTS_ETC"/*.ca.crt; do
+  l=${f##*/}; l=${l%.ca.crt}
+  [ -n "${keep[$l]:-}" ] && [ -n "${INTERCEPT[$l]:-}" ] || rm -f "$f"
 done
 shopt -u nullglob
 if [ "$held" = 1 ]; then echo "    listeners (stopped): ${SOCKETS[*]}"
