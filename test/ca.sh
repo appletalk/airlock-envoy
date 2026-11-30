@@ -32,9 +32,10 @@ sed -e "s#^DIR=/etc/airlock-envoy/intercept\$#DIR=$D#" \
     -e "s#^LOCK=/run/airlock-envoy-ca.lock #LOCK=$work/lock #" \
     -e "s#^  installing=1\$#  ls -A \"\$tmp\" > $work/at-install; stat -c '%a %n' \"\$tmp\" \"\$tmp\"/* > $work/at-install.modes; installing=1#" \
     -e 's#^    mv -f "$new" "$DIR/$h.yaml"$#    [ -z "${FAIL_MV:-}" ] || [ "$h" != platform.claude.com ] || false\n&#' \
+    -e 's#^  installing=2$#&; [ -z "${KILL_AFTER_INSTALL:-}" ] || kill -TERM $$#' \
     -e 's#^    new="$(mktemp "$DIR/.new.XXXXXX")"$#&; k=$((${k:-0} + 1)); [ -z "${KILL_MID_INSTALL:-}" ] || [ "$k" != 2 ] || kill -TERM $$#' \
     install/airlock-envoy-ca > "$work/ca"
-[ "$(grep -c "$work" "$work/ca")" = 6 ] && grep -q 'FAIL_MV' "$work/ca" && grep -q 'KILL_MID_INSTALL' "$work/ca" && grep -q '^need_root() { :; }' "$work/ca" && grep -q '^own() { :; }' "$work/ca" \
+[ "$(grep -c "$work" "$work/ca")" = 6 ] && grep -q 'FAIL_MV' "$work/ca" && grep -q 'KILL_AFTER_INSTALL' "$work/ca" && grep -q 'KILL_MID_INSTALL' "$work/ca" && grep -q '^need_root() { :; }' "$work/ca" && grep -q '^own() { :; }' "$work/ca" \
   && grep -q 'exec 3< "$TTY"' "$work/ca" && ! grep -q '>&3$' "$work/ca" && ! grep -q 'getent group' "$work/ca" \
   || { echo "FAIL the test copy's substitutions didn't take"; exit 1; }
 ca() { bash "$work/ca" "$@"; }
@@ -67,7 +68,7 @@ out="$(ca mint 2>&1)"; rc=$?
 for a in '\n' 'yes\n' '' 'mint\nx\n' 'mint\n' 'mint\n\nyes\n' 'mint\n\n' ' mint\n' 'mint \n' 'mint\n \n' 'mint\n\t\n' 'mint\n\n \n'; do
   answer "$a"
   out="$(ca mint 2>&1)"; rc=$?
-  [ "$rc" != 0 ] && [[ "$out" == *"before step"*"nothing was installed"* ]] && [ -z "$(ls -A "$D" 2>/dev/null)" ] \
+  [ "$rc" != 0 ] && [[ "$out" == *"at step"*"nothing was installed"* ]] && [ -z "$(ls -A "$D" 2>/dev/null)" ] \
     && [ "$(shm_dirs)" = "$before" ] \
     && ok "mint answered '${a//\\n/|}': stopped, nothing installed, no temporary key left" || fail "mint answered '$a' (rc $rc): $out"
 done
@@ -214,6 +215,24 @@ s="$(ca status 2>&1)"
   && [ -z "$(find "$D" -name '.new.*')" ] && [ "$(shm_dirs)" = "$before" ] \
   && ok "SIGTERM with the first leaf renamed and the second's .new file made: says so, status BROKEN, no .new file or key left" || fail "killed install (rc $rc): $out / $s"
 
+# --- a signal once the new set is in place, and one at a prompt ---------------------------------
+cp -a "$work/set1/." "$D/"
+answer 'mint\n\nrotate\n'; out="$(KILL_AFTER_INSTALL=1 bash "$work/ca" rotate 2>&1)"; rc=$?
+[ "$rc" != 0 ] && [[ "$out" == *"interrupted after the install: the new set is in place"* ]] && [[ "$out" != *"unchanged"* ]] \
+  && [ "$(openssl x509 -noout -fingerprint -sha256 -in "$D/ca.crt")" != "$fp1" ] && ca check >/dev/null 2>&1 \
+  && ok "SIGTERM once the set is installed: says the new set is in place (it is, and whole)" || fail "signal after install (rc $rc): $out"
+cp -a "$work/set1/." "$D/"
+rm -f "$work/answers"; mkfifo "$work/answers"
+exec 7<> "$work/answers"   # a writer that never writes: the run waits at its first prompt
+bash "$work/ca" rotate > "$work/prompt.out" 2>&1 & pid=$!
+for _ in $(seq 100); do grep -q 'Type "mint"' "$work/prompt.out" && break; sleep 0.05; done
+kill -TERM "$pid"; wait "$pid"; rc=$?
+exec 7>&-; rm -f "$work/answers"
+out="$(cat "$work/prompt.out")"
+[ "$rc" != 0 ] && [[ "$out" == *"interrupted at step 1: nothing was installed; the installed set is unchanged"* ]] \
+  && [ "$(openssl x509 -noout -fingerprint -sha256 -in "$D/ca.crt")" = "$fp1" ] && [ "$(shm_dirs)" = "$before" ] \
+  && ok "SIGTERM at a prompt: interrupted at step 1, unchanged, no key left" || fail "signal at a prompt (rc $rc): $out"
+
 # --- broken sets ------------------------------------------------------------------------------
 cp -a "$work/set1/." "$D/"
 rm "$D/platform.claude.com.yaml"
@@ -272,6 +291,17 @@ sed -e 's#constraints+=",permitted;DNS:$h,excluded;DNS:.$h"#constraints+=",permi
 answer 'mint\n\n\n'; out="$(bash "$work/ca-subdomains" mint 2>&1)"; rc=$?
 grep -q 'constraints+=",permitted;DNS:$h"' "$work/ca-subdomains" && [ "$rc" != 0 ] && [[ "$out" == *"vouched for DNS:probe.api.anthropic.com"* ]] \
   && [ -z "$(ls -A "$work/d2" 2>/dev/null)" ] && ok "a CA without the subdomain exclusions: the probe under a host verifies, nothing installed" || fail "subdomain guard (rc $rc): $out"
+guard() {  # guard <name> <sed expression on the tool> <expected text>: the mutant installs nothing
+  sed -e "$2" -e "s#^DIR=$D\$#DIR=$work/d2#" "$work/ca" > "$work/ca-mutant"
+  rm -rf "$work/d2"; answer 'mint\n\n\n'; local out rc; out="$(bash "$work/ca-mutant" mint 2>&1)"; rc=$?
+  ! cmp -s "$work/ca" "$work/ca-mutant" && [ "$rc" != 0 ] && [[ "$out" == *"$3"* ]] && [ -z "$(ls -A "$work/d2" 2>/dev/null)" ] \
+    && [ "$(shm_dirs)" = "$before" ] && ok "$1: refused, nothing installed" || fail "$1 (rc $rc): $out"
+}
+guard "a CA without the IP exclusions: the IP probe verifies" 's#,excluded;IP:0.0.0.0/0.0.0.0,excluded;IP:::/::"#"#' "vouched for IP:127.0.0.1"
+guard "a CA without the URI constraint: the URI probe verifies" 's#,permitted;URI:.invalid##' "vouched for URI:https://probe.example/"
+guard "a CA without the email constraint: the email probe verifies" 's#,permitted;email:.invalid##' "vouched for email:probe@probe.example"
+mkdir -p "$work/notshm"
+guard "a /dev/shm that is not a tmpfs (a plain directory)" "s#/dev/shm#$work/notshm#g" "is not a tmpfs"
 sed -e 's#-extfile "$tmp/probe.ext" -extensions "$p" -out "$tmp/probe-$p.crt"; } 2>#-extfile "$tmp/probe.ext" -extensions "$p" -not_before 20200101000000Z -not_after 20200102000000Z -out "$tmp/probe-$p.crt"; } 2>#' \
     -e "s#^DIR=$D\$#DIR=$work/d2#" "$work/ca" > "$work/ca-probe-expired"
 answer 'mint\n\n\n'; out="$(bash "$work/ca-probe-expired" mint 2>&1)"; rc=$?

@@ -194,31 +194,36 @@ ask_enter() {
   local a
   [ "$dry" = 0 ] || return 0
   printf '%s' "  Enter to continue, anything else stops: " >&3
-  IFS= read -r -u 3 a || { [ $? -le 128 ] || stop interrupted; stop "no answer (end of input)"; }
+  IFS= read -r -u 3 a || stop "no answer (end of input)"
   [ -z "$a" ] || stop "stopped"
 }
 ask_word() {
   local a
   [ "$dry" = 0 ] || return 0
   printf '%s' "  Type \"$1\" to do this, anything else stops: " >&3
-  IFS= read -r -u 3 a || { [ $? -le 128 ] || stop interrupted; stop "no answer (end of input)"; }
+  IFS= read -r -u 3 a || stop "no answer (end of input)"
   [ "$a" = "$1" ] || stop "stopped (\"$a\" is not \"$1\")"
 }
 stop() {
   echo
-  if [ "$installing" = 1 ]; then
-    installing=0   # said here; the exit trap needn't say it again
-    echo "$1 during the install: the set may be part old, part new (airlock-envoy-ca status shows it); run airlock-envoy-ca rotate." >&2
-  else
-    echo "$1 before step $stepno: nothing was installed$([ "$op" = rotate ] && echo "; the installed set is unchanged")." >&2
-  fi
+  case "$installing" in
+    1) echo "$1 during the install: the set may be part old, part new (airlock-envoy-ca status shows it); run airlock-envoy-ca rotate." >&2 ;;
+    2) echo "$1 after the install: the new set is in place (airlock-envoy-ca status shows it)." >&2 ;;
+    *) echo "$1 at step $stepno: nothing was installed$([ "$op" = rotate ] && echo "; the installed set is unchanged")." >&2 ;;
+  esac
+  installing=0   # said here; the exit trap needn't say it again
   echo "The new CA key (if one was made) is destroyed on exit." >&2
   exit 1
 }
 stepno=0 installing=0
-# A run that fails between the first rename and the last (an error, not a signal: stop says that).
+# installing: 0 before the install, 1 during it, 2 once the set is in place.
+# A run that fails during or after the install (an error, not a signal: stop says that).
 fail_install() {
-  echo "airlock-envoy-ca: the install failed partway: the set may be part old, part new (airlock-envoy-ca status shows it); run airlock-envoy-ca rotate." >&2
+  if [ "$installing" = 2 ]; then
+    echo "airlock-envoy-ca: failed after the install: the new set is in place (airlock-envoy-ca status shows it)." >&2
+  else
+    echo "airlock-envoy-ca: the install failed partway: the set may be part old, part new (airlock-envoy-ca status shows it); run airlock-envoy-ca rotate." >&2
+  fi
 }
 step() {  # step <title> <why...>: a header, then the lines that explain it
   stepno=$((stepno + 1))
@@ -248,7 +253,7 @@ cmd_mint() {
     if [ "$op" = rotate ] && [ "$state" = none ]; then die "no set installed yet ($DIR): airlock-envoy-ca mint"; fi
     tmp="$(tmpdir)"
     # shellcheck disable=SC2064  # the path now
-    trap "rc=\$?; rm -rf '$tmp'; rm -f '$DIR'/.new.*; [ \$rc = 0 ] || [ \"\$installing\" != 1 ] || fail_install" EXIT
+    trap "rc=\$?; rm -rf '$tmp'; rm -f '$DIR'/.new.*; [ \$rc = 0 ] || [ \"\$installing\" = 0 ] || fail_install" EXIT
     trap 'stop interrupted' INT TERM HUP
   else
     tmp="<tmp>"
@@ -368,8 +373,9 @@ INTRO
       if v="$(openssl verify -x509_strict -CAfile "$tmp/ca.crt" "$tmp/probe-$p.crt" 2>&1)"; then
         die "the CA vouched for ${probe[$p]}, outside its constraint: not installed"
       fi
-      # Every error openssl reports (it lists them all) must be a name-constraint one: 47
-      # permitted or 48 excluded subtree violation; anything else means the probe proves nothing.
+      # The error must be a name-constraint one (47 permitted, 48 excluded subtree violation):
+      # openssl stops at it, and every check it makes before (extensions, strictness, signature,
+      # time) has another code, so a probe failing for any other reason proves nothing.
       errs="$(sed -n 's/^error \([0-9]*\) at .*/\1/p' <<< "$v" | sort -u | tr '\n' ' ')"
       [[ "$errs" =~ ^(4[78]\ )+$ ]] \
         || die "the probe for ${probe[$p]} failed for another reason than its name, so it proves nothing: $(head -2 <<< "$v" | tr '\n' ' ')"
@@ -416,7 +422,7 @@ INTRO
   install -d -m 0750 "$DIR"; own "$DIR"
   installing=1
   install_set "$fp"
-  installing=0
+  installing=2
   rm -rf "$tmp"
   echo
   echo "Installed: CA sha256 $fp"

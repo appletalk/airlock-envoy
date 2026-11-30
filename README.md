@@ -548,7 +548,8 @@ sudo airlock-envoy-ca rotate        # a new set in place: boxes trusting the old
 ```
 
 `airlock-envoy-ca-check.timer` checks it daily: a journal warning and a failed unit from 14 days
-before expiry (critical from 3), so a notifier hooked to the unit (`OnFailure=`) hears of it.
+before expiry (critical from 3), for a broken set, and when Envoy serves another certificate or
+its admin socket doesn't answer, so a notifier hooked to the unit (`OnFailure=`) hears of it.
 Envoy uses the set only for a listener that intercepts; until then it is inert.
 
 ### The kill switch
