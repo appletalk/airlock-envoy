@@ -267,6 +267,10 @@ do
   ok(r and dm["airlock.intercept:refused"] == "too-large", "a body over MAX_BODY refused")
   T.MAX_BODY = save
 end
+-- the 64-byte look: a result name or "limited" counts only when it is the whole value
+ok(why('{"x":{"type":"web_search_result' .. string.rep("x", 70) .. '"}}') == "server-web-tool", "web_search_result followed by more than 64 bytes: a web tool")
+ok(why('{"networking":{"type":"limited' .. string.rep(" ", 60) .. 'x"}}') == "sandbox-egress", "limited followed by more: not limited")
+ok(why('{"x":{"type":"web_search_res"}}') == "server-web-tool", "web_search_res (not _result): a web tool")
 -- Remote Control's exemption is that one path, not any path ending like it
 do
   local rc = '{"events":[{"type":"system","mcp_servers":[]}]}'

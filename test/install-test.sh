@@ -570,7 +570,9 @@ out="$(x airlock-envoy-apply 2>&1)" && rc=0 || rc=$?
 ck "no intercept line: the CA gone from beside the socket and from /etc, Envoy's config without interception" \
    '[ "$rc" = 0 ] && ! x test -e "$CA_RUN" && ! x test -e "$CA_ETC" && ! x grep -q icept- /etc/airlock-envoy/envoy.yaml'
 site "extra @anthropic" "client extra client" "intercept extra anthropic prepare"
-x airlock-envoy-apply >/dev/null 2>&1 || true
+out="$(x airlock-envoy-apply 2>&1)" && rc=0 || rc=$?
+ck "a second intercepting listener: applied, its ca.conf and its CA in place" \
+   '[ "$rc" = 0 ] && x test -f /etc/systemd/system/airlock-envoy-proxy@extra.socket.d/ca.conf && x test -f /etc/airlock-envoy/clients/extra.ca.crt && x test -f /run/airlock-envoy/client/extra.ca.crt'
 site
 x airlock-envoy-apply >/dev/null 2>&1 || true
 ck "a listener gone: its drop-ins (client.conf, ca.conf) and its CA gone" \

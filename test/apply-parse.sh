@@ -1279,7 +1279,7 @@ grep -q 'anthropic-intercept: { host: "api.anthropic.com", paths: "log", content
 if [ "$uid" -ge 1000 ]; then
   printf 'a @anthropic\nclient a %s\nintercept a anthropic prepare\n' "$me" > "$work/site"
   want="[Socket]
-ExecStartPost=-/usr/bin/install -m 0644 -o root -g root /etc/airlock-envoy/clients/a.ca.crt /run/airlock-envoy/$me/a.ca.crt
+ExecStartPost=/bin/sh -c '[ ! -f /etc/airlock-envoy/clients/a.ca.crt ] || /usr/bin/install -m 0644 -o root -g root /etc/airlock-envoy/clients/a.ca.crt /run/airlock-envoy/$me/a.ca.crt'
 ExecStopPost=/usr/bin/rm -f /run/airlock-envoy/$me/a.ca.crt"
   ( set -e; # shellcheck disable=SC1090  # the functions out of apply
     source <(sed -n '/^ca_dropin_path()/p; /^render_ca_dropin()/,/^}/p; /^socket_dropin_path()/p' "$apply")

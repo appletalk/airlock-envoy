@@ -237,6 +237,10 @@ intercept agent-web anthropic prepare
 - `platform.claude.com` is open for `/v1/oauth/` only, and its bodies (the login exchange) are
   never read. Each tunnel answers for its own host only (421), and WebSocket upgrades are
   refused (an `h2c` upgrade header is dropped; the request goes on as HTTP/1.1, checked).
+- **A conversation can trip the content rules by itself**: a tool input the model wrote that
+  holds `"source":{"type":"url"}` or `"networking":{"type":...}` refuses that request and every
+  later turn of the conversation (they repeat it). Rare with Claude Code's own tools; put
+  `content log` on a listener where it bites, and the log shows which rule.
 - **No other way to Anthropic** on an intercepting listener: apply refuses other entries under
   `anthropic.com`, `claude.com` and `claude.ai` (or the two hosts on another port) there, and
   its `web` profile refuses those names as server names. Addresses are another matter: through

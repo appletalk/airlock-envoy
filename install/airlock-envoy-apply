@@ -2683,7 +2683,7 @@ render_ca_dropin() {
   cat <<EOF
 # Rendered by airlock-envoy-apply. Listener $l's interception CA, if it has one.
 [Socket]
-ExecStartPost=-/usr/bin/install -m 0644 -o root -g root $CLIENTS_ETC/$l.ca.crt $d/$l.ca.crt
+ExecStartPost=/bin/sh -c '[ ! -f $CLIENTS_ETC/$l.ca.crt ] || /usr/bin/install -m 0644 -o root -g root $CLIENTS_ETC/$l.ca.crt $d/$l.ca.crt'
 ExecStopPost=/usr/bin/rm -f $d/$l.ca.crt
 EOF
 }
