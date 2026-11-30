@@ -87,7 +87,10 @@ wait
 failed=0
 for name in "${order[@]}"; do
   read -r rc s < "$logs/$name.result" || { rc=1 s='?'; }
-  case "$rc" in 0) st=ok ;; 3) st=skip ;; *) st=FAIL; failed=1 ;; esac   # 3: a tool missing, skipped
+  # 3: a tool missing, skipped. A suite that exits with its failure count can also end with 3:
+  # a FAIL line in its log makes it a failure, whatever the code.
+  if [ "$rc" = 3 ] && grep -q '^FAIL' "$logs/$name.log"; then rc=1; fi
+  case "$rc" in 0) st=ok ;; 3) st=skip ;; *) st=FAIL; failed=1 ;; esac
   printf '%-4s %-24s %6s s  %s\n' "$st" "$name" "$s" "$(grep -c '^ok' "$logs/$name.log") checks ok"
   case "$rc" in 0|3) ;; *) grep -E '^FAIL' "$logs/$name.log" | sed 's/^/       /' ;; esac
   [ "$rc" = 0 ] || [ "$rc" = 3 ] || grep -q '^FAIL' "$logs/$name.log" || tail -3 "$logs/$name.log" | sed 's/^/       /'
