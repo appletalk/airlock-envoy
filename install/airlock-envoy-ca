@@ -45,6 +45,7 @@ own() { chown root:airlock-envoy "$@"; }   # Envoy's group reads the leaves
 # signal at any point leaves nothing behind. mkdir refuses a name that exists.
 make_tmp() {
   [ "$(stat -f -c %T /dev/shm 2>/dev/null)" = tmpfs ] || die "/dev/shm is not a tmpfs: the CA key is never written to a disk"
+  [ -n "${SRANDOM:-}" ] || die "needs bash 5.1 or newer (SRANDOM, for the key directory's name)"
   printf -v tmp '/dev/shm/airlock-envoy-ca.%08x%08x' "$SRANDOM" "$SRANDOM"
   mkdir -m 0700 "$tmp" || { tmp=""; die "could not make a temporary directory in /dev/shm"; }
 }
@@ -227,23 +228,31 @@ state_msg() {
 }
 # Messages go to the stderr saved when the run began (fd 4): a signal can land while a command's
 # stderr is redirected to a file the exit trap deletes.
-# Once a run is ending, signals wait: a second Ctrl+C, or any other signal that would end the
-# shell, must not cut the clean-up short. (Arrays: a trap can run inside "IFS= read", where a
-# string would not split.) QUIET are the signals a run answers with stop.
-QUIET=(INT TERM HUP PIPE QUIT)
-ENDING=("${QUIET[@]}" USR1 USR2 ALRM VTALRM PROF XCPU XFSZ)
+# SIGNALS: every signal that can be caught and whose default action ends the process (bash's own
+# list, real-time ones included; not KILL, which nothing can catch, nor those that stop, continue
+# or are ignored by default). A run answers each with stop, and once it is ending ignores them
+# all: a second Ctrl+C must not cut the clean-up short. (An array: a trap can run inside
+# "IFS= read", where a string would not split.)
+SIGNALS=()
+while read -r sig; do
+  case "$sig" in
+    SIG*"("*|SIGKILL|SIGSTOP|SIGCHLD|SIGCONT|SIGTSTP|SIGTTIN|SIGTTOU|SIGURG|SIGWINCH) ;;
+    SIG*) SIGNALS+=("${sig#SIG}") ;;
+  esac
+done < <(compgen -A signal)
 stop() {
-  trap '' "${ENDING[@]}"
+  trap '' "${SIGNALS[@]}"
   { echo; state_msg "$1"; echo "The new CA key (if one was made) is destroyed on exit."; } >&4 2>/dev/null || true
   said=1
   exit 1
 }
 ended() {  # the exit trap: the key goes, leftovers go, and an end nobody explained is explained
-  trap '' "${ENDING[@]}"
-  [ -z "$tmp" ] || rm -rf "$tmp"
-  rm -f "$DIR"/.new.*
-  # Not finished and not said: an error, or a signal with no trap of its own (bash then ends
-  # with that signal's status).
+  trap '' "${SIGNALS[@]}"
+  set +e   # a failing removal must not cut the rest short
+  # Only a directory of root's own (-O): never one another account put under the same name.
+  [ -z "$tmp" ] || [ ! -O "$tmp" ] || rm -rf "$tmp"
+  rm -f "$DIR"/.new.* 2>/dev/null
+  # Not finished and not said: an error (every signal but KILL goes through stop).
   [ "$finished" = 1 ] || [ "$said" = 1 ] || { echo; state_msg "airlock-envoy-ca: failed"; } >&4 2>/dev/null || true
 }
 stepno=0 installing=0 said=0 finished=0
@@ -276,7 +285,7 @@ cmd_mint() {
     if [ "$op" = rotate ] && [ "$state" = none ]; then die "no set installed yet ($DIR): airlock-envoy-ca mint"; fi
     tmp=""
     trap ended EXIT
-    trap 'stop interrupted' "${QUIET[@]}"
+    trap 'stop interrupted' "${SIGNALS[@]}"
     make_tmp
   else
     tmp="<tmp>"

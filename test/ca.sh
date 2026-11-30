@@ -17,7 +17,8 @@ envoy_pid=""
 cleanup() {
   [ -z "$envoy_pid" ] || { kill "$envoy_pid" 2>/dev/null; wait "$envoy_pid" 2>/dev/null; }
   rm -rf "$work"
-  local d; for d in $(shm_dirs); do grep -qxF "$d" <<< "${before:-}" || { echo "FAIL left behind: $d (removed)"; rm -rf "$d"; }; done
+  local d left=0; for d in $(shm_dirs); do grep -qxF "$d" <<< "${before:-}" || { echo "FAIL left behind: $d (removed)"; rm -rf "$d"; left=1; }; done
+  [ "$left" = 0 ] || exit 1
 }
 trap cleanup EXIT
 fails=0
@@ -240,7 +241,7 @@ out="$(cat "$work/prompt.out")"
   && [ "$(openssl x509 -noout -fingerprint -sha256 -in "$D/ca.crt")" = "$fp1" ] && [ "$(shm_dirs)" = "$before" ] \
   && ok "SIGTERM at a prompt: interrupted at step 1, unchanged, no key left" || fail "signal at a prompt (rc $rc): $out"
 
-sed 's#^run() { "$@"; }#run() { [ -z "${SLOW_RUN:-}" ] || sleep 30; "$@"; }#' "$work/ca" > "$work/ca-slow"
+sed 's#^run() { "$@"; }#run() { [ -z "${SLOW_RUN:-}" ] || sleep 30 9>\&-; "$@"; }#' "$work/ca" > "$work/ca-slow"
 answer 'mint\n'; setsid env SLOW_RUN=1 bash "$work/ca-slow" rotate > "$work/slow.out" 2>&1 & pid=$!
 for _ in $(seq 100); do grep -q 'Type "mint"' "$work/slow.out" && break; sleep 0.05; done
 sleep 0.3; kill -TERM -- "-$pid"; wait "$pid"; rc=$?
@@ -252,22 +253,20 @@ grep -q 'SLOW_RUN' "$work/ca-slow" && [ "$rc" != 0 ] && [[ "$out" == *"interrupt
 # A failure before the install; a second signal during the clean-up; a closed pipe; a signal
 # with no trap of its own. Each: one state line, nonzero, no key left.
 sed -e 's#^run() { "$@"; }#run() { [ -z "${FAIL_RUN:-}" ] || return 1; "$@"; }#' \
-    -e 's#^  \[ -z "$tmp" \] || rm -rf "$tmp"$#  [ -z "${SLOW_END:-}" ] || sleep 2\n&#' \
-    -e 's#^    make_tmp$#&; [ -z "${SLOW_TMP:-}" ] || sleep 2#' \
-    -e 's#^  { echo; state_msg "$1";#  [ -z "${SLOW_STOP:-}" ] || sleep 2\n&#' "$work/ca" > "$work/ca-ends"
+    -e 's#^  \[ -z "$tmp" \] || \[ ! -O "$tmp" \] || rm -rf "$tmp"$#  [ -z "${SLOW_END:-}" ] || sleep 2 9>\&-\n&#' \
+    -e 's#^    make_tmp$#&; [ -z "${SLOW_TMP:-}" ] || sleep 2 9>\&-#' \
+    -e 's#^  said=1$#  [ -z "${SLOW_STOP:-}" ] || sleep 2 9>\&-\n&#' "$work/ca" > "$work/ca-ends"
 [ "$(grep -c 'FAIL_RUN\|SLOW_END\|SLOW_TMP\|SLOW_STOP' "$work/ca-ends")" = 4 ] && ok "the exit-path test copy took its hooks" || fail "the exit-path hooks didn't take"
 answer 'mint\n'; out="$(FAIL_RUN=1 bash "$work/ca-ends" rotate 2>&1)"; rc=$?
 [ "$rc" != 0 ] && [[ "$out" == *"making the CA failed"* ]] && [[ "$out" == *"failed at step 1: nothing was installed; the installed set is unchanged"* ]] \
   && [ "$(states "$out")" = 1 ] && [ "$(shm_dirs)" = "$before" ] \
   && ok "an error before the install: its reason and one state line" || fail "error before install (rc $rc): $out"
-# dfl <cmd...>: run it with INT, QUIT and PIPE at their defaults (a background job of a
-# non-interactive shell starts with INT and QUIT ignored, and an ignored-at-start signal can't be
-# trapped), as a terminal would start it.
-dfl() {   # exec: started with & it must be the run itself, so $! is the run's pid
-  exec python3 -I -c 'import os, signal, sys
+# "${DFL[@]}" <cmd...>: run it with INT, QUIT and PIPE at their defaults, as a terminal would
+# start it. A plain command started with & by a non-interactive shell gets INT and QUIT ignored,
+# and bash can't trap a signal ignored at its start. (A plain command, so $! is the run itself.)
+DFL=(python3 -I -c 'import os, signal, sys
 for s in (signal.SIGINT, signal.SIGQUIT, signal.SIGPIPE): signal.signal(s, signal.SIG_DFL)
-os.execvp(sys.argv[1], sys.argv[1:])' "$@"
-}
+os.execvp(sys.argv[1], sys.argv[1:])')
 # reap <pid>: its exit status, or 99 and a KILL after 30 s (a run that ignores a signal mustn't
 # hang the suite)
 reap() {
@@ -276,11 +275,16 @@ reap() {
   kill -0 "$1" 2>/dev/null && { kill -KILL "$1"; wait "$1" 2>/dev/null; return 99; }
   wait "$1"
 }
-at_prompt() {  # at_prompt <out file> <env...>: start a run waiting at its first prompt; sets pid
+at_prompt() {  # at_prompt <out file> [STEP2] <env...>: a run waiting at its first prompt, or with
+               # STEP2 at the second (the CA key exists there); sets pid
   rm -f "$work/answers"; mkfifo "$work/answers"; exec 7<> "$work/answers"
-  : > "$1"; local f=$1; shift
-  dfl env "$@" bash "$work/ca-ends" rotate > "$f" 2>&1 & pid=$!
+  : > "$1"; local f=$1 step2=0; shift
+  [ "${1:-}" != STEP2 ] || { step2=1; shift; }
+  "${DFL[@]}" env "$@" bash "$work/ca-ends" rotate > "$f" 2>&1 & pid=$!
   for _ in $(seq 100); do grep -q 'Type "mint"' "$f" && break; sleep 0.05; done
+  [ "$step2" = 1 ] || return 0
+  printf 'mint\n' >&7
+  for _ in $(seq 100); do grep -q 'Enter to continue' "$f" && break; sleep 0.05; done
 }
 at_prompt "$work/twice.out" SLOW_END=1
 kill -TERM "$pid"; sleep 1; kill -TERM "$pid" 2>/dev/null; wait "$pid"; rc=$?
@@ -298,7 +302,7 @@ signal_run() {
   local name=$1 s1=$2 s2=$3 rc out; shift 3
   answer 'mint\n'
   if [ "${1:-}" = SLOW_TMP=1 ]; then
-    : > "$work/sig.out"; dfl env "$@" bash "$work/ca-ends" rotate > "$work/sig.out" 2>&1 & pid=$!
+    : > "$work/sig.out"; "${DFL[@]}" env "$@" bash "$work/ca-ends" rotate > "$work/sig.out" 2>&1 & pid=$!
     for _ in $(seq 100); do [ "$(shm_dirs)" != "$before" ] && break; sleep 0.02; done
   else
     at_prompt "$work/sig.out" "$@"
@@ -306,18 +310,28 @@ signal_run() {
   kill "-$s1" "$pid"; [ "$s2" = - ] || { sleep 0.5; kill "-$s2" "$pid" 2>/dev/null; }
   reap "$pid"; rc=$?; exec 7>&- 2>/dev/null; rm -f "$work/answers"; out="$(cat "$work/sig.out")"
   [ "$rc" != 0 ] && [ "$(states "$out")" = 1 ] && [ "$(shm_dirs)" = "$before" ] \
+    && [[ "$out" == *"interrupted "* ]] \
     && { [ "${1:-}" != SLOW_TMP=1 ] || [[ "$out" == *"before step 1: nothing was installed"* ]]; } \
     && ok "$name: one state line, nonzero, no key directory left" || fail "$name (rc $rc): $out / $(shm_dirs)"
 }
 signal_run "SIGTERM just after the key directory is made" TERM - SLOW_TMP=1
 signal_run "SIGQUIT at a prompt" QUIT -
+signal_run "SIGINT at a prompt" INT -
 signal_run "SIGINT, then SIGTERM while stop runs" INT TERM SLOW_STOP=1
 signal_run "SIGTERM at a prompt, then USR1 during the clean-up" TERM USR1 SLOW_END=1
-at_prompt "$work/usr1.out"
-kill -USR1 "$pid"; wait "$pid"; rc=$?
-exec 7>&-; rm -f "$work/answers"; out="$(cat "$work/usr1.out")"
-[ "$rc" != 0 ] && [[ "$out" == *"failed at step 1: nothing was installed"* ]] && [ "$(states "$out")" = 1 ] && [ "$(shm_dirs)" = "$before" ] \
-  && ok "a signal with no trap (USR1): one state line, no key left" || fail "USR1 (rc $rc): $out"
+cp -a "$work/set1/." "$D/"; : > "$D/.new.stale"; chmod 0555 "$D"
+answer 'mint\n'; out="$(FAIL_RUN=1 bash "$work/ca-ends" rotate 2>&1)"; rc=$?
+chmod 0750 "$D"; rm -f "$D/.new.stale"
+[ "$rc" != 0 ] && [ "$(states "$out")" = 1 ] && [ "$(shm_dirs)" = "$before" ] \
+  && ok "the target directory read-only: the exit trap still gives its state line" || fail "read-only target (rc $rc): $out"
+# Signals bash has no default trap for, at the second prompt, where the CA key exists.
+for sig in USR1 ALRM PROF IO PWR STKFLT RTMIN RTMIN+3 RTMAX; do
+  at_prompt "$work/exotic.out" STEP2
+  kill "-$sig" "$pid"; reap "$pid"; rc=$?
+  exec 7>&-; rm -f "$work/answers"; out="$(cat "$work/exotic.out")"
+  [ "$rc" != 0 ] && [[ "$out" == *"interrupted at step 2: nothing was installed"* ]] && [ "$(states "$out")" = 1 ] && [ "$(shm_dirs)" = "$before" ] \
+    && ok "SIG$sig with the CA key made: interrupted, one state line, no key left" || fail "SIG$sig (rc $rc): $out / $(shm_dirs)"
+done
 answer 'mint\n\nrotate\n'; bash "$work/ca-ends" rotate 2> "$work/pipe.err" | head -c 1 > /dev/null; rc=${PIPESTATUS[0]}
 out="$(cat "$work/pipe.err")"
 [ "$rc" != 0 ] && [ "$(states "$out")" = 1 ] && [[ "$out" == *"interrupted at step"*"nothing was installed"* ]] && [ "$(shm_dirs)" = "$before" ] \
