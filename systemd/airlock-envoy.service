@@ -43,11 +43,11 @@ UMask=0077
 
 # A crash makes Envoy dump the requests in flight to stderr, one header a line, the injected
 # credential included ('authorization', 'Bearer ...'), and with interception (intercept ... on)
-# the box's own login or API key ('x-api-key', 'sk-ant-...'). Such lines, and any naming an
-# Authorization or x-api-key header, a bearer token or an Anthropic key, never reach the journal
+# the box's own login, API key or cookies ('x-api-key', 'sk-ant-...', 'cookie'). Such lines, and any
+# naming an Authorization, x-api-key or cookie header, a bearer token or an Anthropic key, never reach the journal
 # (systemd 253 and later; an older one ignores the key, so keep its journal readers few). No
 # quotes, spaces or backslashes in the pattern, so no unit-file unquoting can change it.
-LogFilterPatterns=~(?i)(proxy-)?authori[sz]ation.{0,2}[:,]|bearer[[:space:]]|x-api-key|sk-ant-
+LogFilterPatterns=~(?i)(proxy-)?authori[sz]ation.{0,2}[:,]|bearer[[:space:]]|x-api-key|sk-ant-|cookie.{0,2}[:,]
 
 NoNewPrivileges=yes
 CapabilityBoundingSet=
@@ -79,8 +79,8 @@ SystemCallFilter=mincore
 SystemCallFilter=~@privileged @resources
 LimitCORE=0
 # A backstop for the host: Envoy runs in tens of megabytes; interception holds requests for its
-# check (bounded per listener, see airlock-envoy-apply's icept_overload). Past this the kernel
-# ends Envoy and systemd starts it again (Restart=on-failure), so the host is never at risk.
+# check, at most 256 MiB per intercepting listener (airlock-envoy-apply, ICEPT_CONNS). Past this
+# the kernel ends Envoy and systemd starts it again (Restart=on-failure): the host is never at risk.
 MemoryMax=4G
 LimitNOFILE=65536
 MemorySwapMax=0

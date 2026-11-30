@@ -240,10 +240,14 @@ intercept agent-web anthropic prepare
   `anthropic.com`, `claude.com` and `claude.ai` (or the two hosts on another port) there, and
   its `web` profile refuses those names as server names. An Anthropic address given as an IP
   entry, or a site fronting for Anthropic, can't be recognised: don't list one.
-- **Bounds**, per intercepting listener: a request up to 16 MiB, arriving whole within a minute;
-  32 connections per host (so at most 512 MiB held) and 8 HTTP/2 requests per connection; the
-  largest HTTP/2 streams reset when Envoy's heap passes 768 MiB. The check's own work stays
-  under a second for the worst body. Other listeners are not slowed or refused by them.
+- **Bounds**, per intercepting listener: the box's side is HTTP/1.1 only (Claude Code's own
+  choice; HTTP/2 would let one connection hold many requests), a request up to 16 MiB arriving
+  whole within a minute, 16 connections per host, idle ones closed after a minute: at most
+  256 MiB held per listener. Nothing acts site-wide, so one box's load doesn't make another
+  listener refuse. The check runs on Envoy's worker threads, which every listener shares: the
+  worst body costs about a third of a second of one, so a box sending such bodies on all 16
+  connections can slow other listeners while it does. The unit's `MemoryMax` (4G) is the host's
+  backstop.
 
 ### Applying
 

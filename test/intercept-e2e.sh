@@ -2,7 +2,7 @@
 # Interception end to end: a site file with four listeners on the built-in anthropic hosts (a:
 # intercept on, the defaults paths log and content enforce; e: paths enforce, content log; w:
 # intercept on and web, with the web Envoy running too; p: no intercept line, the plain tunnel),
-# its rendered config run by a real Envoy (its heap limit lowered, to see it hold), a certificate set
+# its rendered config run by a real Envoy, a certificate set
 # from airlock-envoy-ca, a stand-in for both hosts (test/intercept/upstream.py, TLS 1.3, that
 # counts what reaches it), and clients the way a box sends: CONNECT through the listener's
 # socket. No network. Runs as any user, no podman or root. Needs envoy, python3, openssl,
@@ -65,12 +65,11 @@ sed -e "s#/run/airlock-envoy-internal/#$work/#" -e "s#/etc/airlock-envoy/interce
     -e "s#address: \"platform.claude.com\", port_value: 443#address: \"127.0.0.1\", port_value: $UP#" \
     -e "s#/etc/ssl/certs/ca-certificates.crt#$work/up-ca.pem#" \
     -e "s#path: /var/log/airlock-envoy/access.jsonl#path: $work/access.jsonl#" \
-    -e "s#/run/airlock-envoy-web/#$work/web/#" -e "s#max_heap_size_bytes: 1073741824#max_heap_size_bytes: 268435456#" \
-    -e "s#request_timeout: 60s#request_timeout: 8s#" -e "s#max_connections: 32\$#max_connections: 6#" rendered.yaml > envoy.yaml
+    -e "s#/run/airlock-envoy-web/#$work/web/#" -e "s#request_timeout: 60s#request_timeout: 20s#" rendered.yaml > envoy.yaml
 mkdir web
 "$repo/install/airlock-envoy-apply" --render-web site | sed -e "s#/run/airlock-envoy-web/#$work/web/#" \
     -e "s#path: /var/log/airlock-envoy-web/web.jsonl#path: $work/web.jsonl#" > envoy-web.yaml || { echo "FAIL render-web"; exit 1; }
-[ "$(grep -c "port_value: $UP" envoy.yaml)" -ge 4 ] && ! grep -q '/etc/airlock-envoy/intercept' envoy.yaml && grep -q 'max_heap_size_bytes: 268435456' envoy.yaml \
+[ "$(grep -c "port_value: $UP" envoy.yaml)" -ge 4 ] && ! grep -q '/etc/airlock-envoy/intercept' envoy.yaml && grep -q 'max_connections: 16$' envoy.yaml \
   && ok "render: the intercepting listeners' upstreams and certificates moved here" || fail "the test config"
 
 # Envoy as the units run it: under MemoryDenyWriteExecute (test/mdwe-exec.py) with one worker.
@@ -200,22 +199,22 @@ done
 for _ in $(seq 50); do [ "$(grep -c '"route":"deny-internal-name"' web.jsonl 2>/dev/null)" -ge 4 ] && break; sleep 0.1; done
 [ "$(grep -c '"route":"deny-internal-name"' web.jsonl 2>/dev/null)" = 4 ] && ! grep -q '"route":"web"' web.jsonl \
   && ok "w: Anthropic's names as the server name in a web tunnel refused by the web Envoy (4 of 4, none dialled)" || fail "w web bypass: $(cat web.jsonl 2>/dev/null)"
-# 8e. Many large unfinished requests (HTTP/1.1): the intercepting listener's connection cap
-# (lowered here from 32 to 6) holds what one listener can buffer; the held ones go when the
-# request timeout (lowered here to 8 s) ends them; another listener works throughout.
+# 8e. Many large unfinished requests: the intercepting listener's connection cap (16, as
+# rendered) holds what one listener can buffer; the held ones go when the request timeout
+# (lowered here to 20 s) ends them; other listeners work throughout.
 peak=0
 ( while kill -0 "$envoy_pid" 2>/dev/null; do awk '/VmRSS/ { print $2 }' "/proc/$envoy_pid/status"; sleep 0.2; done > rss.txt ) & sampler=$!
-python3 -I "$repo/test/intercept/client.py" hog "$PXA" "$CA" 16 15 > hog.out 2>&1 & hog=$!
+python3 -I "$repo/test/intercept/client.py" hog "$PXA" "$CA" 24 15 > hog.out 2>&1 & hog=$!
 sleep 3
 code=$(curl -s --http1.1 --max-time 10 -x "http://127.0.0.1:$PXP" --cacert "$work/up-ca.pem" -o /dev/null -w '%{http_code}' https://api.anthropic.com/v1/models)
 code_e=$(post "$PXE" /v1/messages '{"model":"claude-test","messages":[]}')
 wait "$hog"; kill "$sampler" 2>/dev/null; wait "$sampler" 2>/dev/null
 out=$(cat hog.out); peak=$(sort -n rss.txt | tail -1)
 held=$(( $(jq -r .tunnels <<< "$out" 2>/dev/null || echo 0) - $(jq -r .cut <<< "$out" 2>/dev/null || echo 0) ))
-[ "$held" -ge 1 ] && [ "$held" -le 6 ] && kill -0 "$envoy_pid" 2>/dev/null \
-  && ok "16 tunnels x 15 MiB on listener a: Envoy held $held (its cap), refused the rest; peak RSS $((peak / 1024)) MiB" || fail "memory: $out, held $held, peak ${peak} kB"
+[ "$held" -ge 10 ] && [ "$held" -le 16 ] && [ "${peak:-0}" -lt 600000 ] && kill -0 "$envoy_pid" 2>/dev/null \
+  && ok "24 tunnels x 15 MiB on listener a: Envoy held $held (its cap is 16), refused the rest; peak RSS $((peak / 1024)) MiB" || fail "memory: $out, held $held, peak ${peak} kB"
 [ "$code" = 200 ] && [ "$code_e" = 200 ] && ok "meanwhile listeners p (plain tunnel) and e (intercepting) answer normally" || fail "other listeners during the hog: p $code, e $code_e"
-for _ in $(seq 40); do code=$(post "$PXA" /v1/messages '{"model":"claude-test","messages":[]}'); [ "$code" = 200 ] && break; sleep 0.5; done
+for _ in $(seq 60); do code=$(post "$PXA" /v1/messages '{"model":"claude-test","messages":[]}'); [ "$code" = 200 ] && break; sleep 0.5; done
 [ "$code" = 200 ] && ok "once the held requests time out, a model call passes again" || fail "after the hog: $code"
 
 # 8f. Upstream variants, each with its own short Envoy run of the same config: a certificate for
@@ -248,7 +247,7 @@ if command -v node >/dev/null; then
   node "$repo/test/intercept/h2-upstream.js" up.pem up.key h2.port > h2.err 2>&1 & h2=$!
   for _ in $(seq 50); do [ -s h2.port ] && break; sleep 0.1; done
   c=$(variant h2 "$(cat h2.port)" vcode --http2); kill "$h2" 2>/dev/null; wait "$h2" 2>/dev/null
-  [ "$c" = 200 ] && [ "$(jq -r .protocol vresp)" = 2.0 ] && ok "HTTP/2 end to end: the box's HTTP/2 goes upstream as HTTP/2, the call passes" || fail "HTTP/2 pass: $c $(cat vresp)"
+  [ "$c" = 200 ] && [ "$(jq -r .protocol vresp)" = 1.1 ] && ok "a box offering HTTP/2 is answered in HTTP/1.1 (one request per connection), upstream likewise; the call passes" || fail "HTTP/2 offered: $c $(cat vresp)"
 else
   echo "skip HTTP/2 end to end: no node"
 fi

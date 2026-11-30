@@ -76,6 +76,35 @@ do
   _, ctx = why('{"x":{"model":"inner"},"messages":[]}')
   ok(ctx.model == nil, "a nested model is not the request's")
 end
+-- a fully escaped key at the length limit is still read; a URL source in an array is still a source
+local esc = function(k) return (k:gsub(".", function(c) return string.format("\\u%04x", c:byte()) end)) end
+ok(#esc("mcp_servers") == 66 and why('{"' .. esc("mcp_servers") .. '":[{"name":"x"}]}') == "mcp", "mcp_servers fully escaped (66 bytes) refused as mcp")
+ok(why('{"' .. esc("source") .. '":{"' .. esc("type") .. '":"url"}}') == "url-source", "source and type fully escaped: url-source")
+ok(why('{"model":"m","messages":[{"content":[{"type":"document","source":[{"type":"url","url":"https://example.org/a"}]}]}]}') == "url-source", "a URL source inside an array: url-source")
+-- the escaping budget: past it, unreadable; a real-looking body with escapes in values passes
+do
+  local keys = {}
+  for k = 1, 7000 do keys[k] = '"' .. esc("k" .. k % 10) .. '":1' end
+  ok(why("{" .. table.concat(keys, ",") .. "}") == "unreadable", "over 64 KiB of escaped keys: unreadable")
+  local msgs = {}
+  for k = 1, 2000 do msgs[k] = '{"role":"user","content":"line\\n\\t\\"quoted\\" \\u00e9 ' .. k .. '"}' end
+  ok(why('{"model":"m","messages":[' .. table.concat(msgs, ",") .. ']}') == "pass", "escapes in 2000 message values cost nothing against the budget")
+end
+-- strings full of backslashes and quotes, made valid by escaping, never hide what follows them
+do
+  math.randomseed(7)
+  local bad = 0
+  for _ = 1, 2000 do
+    local parts = {}
+    for p = 1, math.random(1, 6) do
+      local r = math.random()
+      parts[p] = r < 0.3 and string.rep("\\", math.random(1, 200)) or r < 0.5 and '"' or r < 0.6 and '\\"' or "ab"
+    end
+    local v = table.concat(parts):gsub("\\", "\\\\"):gsub('"', '\\"')
+    if why('{"a":"' .. v .. '","b":["' .. v .. '"],"tools":[{"type":"web_search_20250305","name":"w"}]}') ~= "server-web-tool" then bad = bad + 1 end
+  end
+  ok(bad == 0, "2000 strings of backslash runs and quotes: every body read, the tool after them found (" .. bad .. " misread)")
+end
 -- worst-case work at the size limit, with the compiler off as in Envoy
 do
   if jit then jit.off() end

@@ -1222,6 +1222,8 @@ refuses "intercept on: another Anthropic name too" "can't also reach console.ant
 refuses "intercept on: the host on another port" "can't also reach api.anthropic.com:8443" "a @anthropic api.anthropic.com:8443\nclient a t\nintercept a anthropic on\n"
 refuses "intercept on: claude.ai"          "can't also reach claude.ai:443" "a @anthropic claude.ai:443\nclient a t\nintercept a anthropic on\n"
 lists "intercept prepare: other Anthropic names still allowed" 'a api.anthropic.com:443\na platform.claude.com:443\na console.anthropic.com:443\na client t' 'a @anthropic console.anthropic.com:443\nclient a t\nintercept a anthropic prepare\n'
+refuses "intercept on: an http line to Anthropic" "can't also reach http://console.anthropic.com" "http console.anthropic.com rules any\na @anthropic http://console.anthropic.com\nclient a t\nintercept a anthropic on\n"
+refuses "intercept on: an http socket named claude.ai" "can't also reach http://claude.ai" "http claude.ai rules any socket /run/x.sock\na @anthropic http://claude.ai\nclient a t\nintercept a anthropic on\n"
 refuses "intercept: built-in listener"    "listener anthropic has no client"   "${I}intercept anthropic anthropic on\n"
 
 # prepare changes nothing in Envoy's config (it only publishes the CA); on, only that listener's.
@@ -1266,8 +1268,10 @@ wl="$(sed -n '/name: "web-w"$/,/name: "web-v"$/p' <<< "$web")"; vl="$(sed -n '/n
 if grep -q 'value_match: { exact: "anthropic.com" }' <<< "$wl" && grep -q 'value_match: { suffix: ".anthropic.com" }' <<< "$wl" \
    && grep -q 'value_match: { suffix: ".claude.ai" }' <<< "$wl" && ! grep -q 'anthropic.com' <<< "$vl" \
    && ! grep -q 'name: envoy.filters.http.json_to_metadata' <<< "$on" && ! grep -q 'stop_accepting_requests' <<< "$on" \
-   && grep -q 'max_connections: 32$' <<< "$on" && grep -q 'reset_high_memory_stream' <<< "$on" && ! grep -q 'fixed_heap' <<< "$none"; then
-  echo "ok   intercept on with web: Anthropic's names refused as server names (prepare: not); no json_to_metadata, no site-wide refusal, 32 connections, the HTTP/2 reset; none of it without interception"
+   && grep -q 'max_connections: 16$' <<< "$on" && ! grep -q 'fixed_heap\|reset_high_memory_stream\|max_concurrent_streams' <<< "$on" \
+   && grep -q 'alpn_protocols: \["http/1.1"\]' <<< "$on" && grep -q 'codec_type: HTTP1' <<< "$on" \
+   && grep -q 'idle_timeout: 60s }' <<< "$on"; then
+  echo "ok   intercept on with web: Anthropic's names refused as server names (prepare: not); no json_to_metadata, nothing site-wide; HTTP/1.1 only, 16 connections, idle ones closed"
 else echo "FAIL intercept: web refusal or limits"; fails=$((fails+1)); fi
 grep -q 'anthropic-intercept: { host: "api.anthropic.com", paths: "log", content: "enforce", usage: "yes" }' <<< "$on" \
   && echo "ok   intercept: defaults paths log, content enforce" || { echo "FAIL intercept defaults"; fails=$((fails+1)); }

@@ -43,17 +43,22 @@ local NS = "airlock.intercept"
 local find, sub, byte, char, floor, lower, match = string.find, string.sub, string.byte, string.char, math.floor, string.lower, string.match
 
 -- Bounds on the work one request can cause (the check runs on Envoy's worker threads, which
--- every listener shares): 16 MiB a request, the nesting, and the values walked (with the
--- decoding bounds below, a worst-case body costs well under a second). Envoy's buffer limit on
--- the listener (the same size) stops a larger body first, with 413.
+-- every listener shares): 16 MiB a request, the nesting, the values walked, and the decoding
+-- below; a worst-case body costs about a third of a second of one worker (JIT off, measured by
+-- test/anthropic-intercept-check.lua). Envoy's buffer limit on the listener (the same size)
+-- stops a larger body first, with 413.
 M.MAX_BODY = 16777216
 M.MAX_DEPTH = 256
-M.MAX_VALUES = 250000
+M.MAX_VALUES = 150000
 -- Keys and type values are decoded (escapes resolved); every other string is only skipped. A key
 -- longer than MAX_KEY_RAW bytes as sent can't decode to any key this looks at (the longest is 11
--- characters, 66 bytes fully escaped), so it isn't decoded; a type value that long is refused.
-M.MAX_KEY_RAW = 128
-M.MAX_TYPE_RAW = 256
+-- characters, 66 bytes fully escaped), so it isn't decoded; a type value over MAX_TYPE_RAW is
+-- refused. Strings with escapes cost the most to decode, and real requests barely have any in
+-- keys and types: past MAX_ESCAPED bytes of them in one request it is refused.
+M.MAX_KEY_RAW = 66
+M.MAX_TYPE_RAW = 128
+M.MAX_ESCAPED = 65536
+local escaped_left = 0
 
 -- ---- paths (DRAFT: from the lab's summary; complete from the log before enforcing) ----------
 -- Each entry: methods ("*" for any) and a Lua pattern for the path without its query, anchored.
@@ -111,13 +116,23 @@ local function ws(s, i)
   return e + 1
 end
 
-local function skip_string(s, i)  -- s at i is '"'; the index after the closing quote
+-- s at i is '"'; the index after the closing quote. Jumps from quote to quote (one search in C
+-- each), and a quote counts as the end when the backslashes just before it are even: escapes
+-- cost nothing to skip, however many there are.
+local function skip_string(s, i)
   local j = i + 1
   while true do
-    local a = find(s, '["\\]', j)
-    if not a then error("unterminated string") end
-    if byte(s, a) == 34 then return a + 1 end
-    j = a + 2
+    local q = find(s, '"', j, true)
+    if not q then error("unterminated string") end
+    local from = q - 64
+    if from < i + 1 then from = i + 1 end
+    local run = #match(sub(s, from, q - 1), "\\*$")
+    if run == q - from and from > i + 1 then   -- a run longer than the window: count it all
+      local k = from - 1
+      while k > i and byte(s, k) == 92 do run = run + 1; k = k - 1 end
+    end
+    if run % 2 == 0 then return q + 1 end
+    j = q + 1
   end
 end
 
@@ -125,6 +140,8 @@ local function read_string(s, i)  -- decoded string, index after it
   local a = find(s, '["\\]', i + 1)
   if not a then error("unterminated string") end
   if byte(s, a) == 34 then return sub(s, i + 1, a - 1), a + 1 end  -- no escapes: the common case
+  escaped_left = escaped_left - (skip_string(s, i) - i)
+  if escaped_left < 0 then error("too much escaping") end
   local out, j = {}, i + 1
   while true do
     a = find(s, '["\\]', j)
@@ -260,6 +277,7 @@ end
 -- object (or is too deep, or has too many values).
 function M.check_body(s)
   local ctx = { types = {}, count = 0, n = 0 }
+  escaped_left = M.MAX_ESCAPED
   local i = ws(s, 1)
   if byte(s, i) ~= 123 then error("not a JSON object") end
   i = walk(s, i, 1, ctx, false, nil)

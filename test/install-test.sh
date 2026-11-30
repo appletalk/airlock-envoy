@@ -148,7 +148,7 @@ ck "envoy and the box socket active" '[ "$(x systemctl is-active airlock-envoy a
 # ignore the key): checked where the distribution has it.
 if [ "$(x systemctl --version | awk 'NR == 1 { print $2 }')" -ge 253 ]; then
   x sh -c 'cat > /root/t-logfilter.sh' <<'EOF'
-printf '%s\n' "    'authorization', 'Bearer T-LEAK-1'" "  'Proxy-Authorization', 'Basic T-LEAK-2'" "authorization: Bearer T-LEAK-3" "    'x-api-key', 'T-LEAK-4'" "    'other', 'sk-ant-oat01-T-LEAK-5'" "    ':authority', 't-kept'"
+printf '%s\n' "    'authorization', 'Bearer T-LEAK-1'" "  'Proxy-Authorization', 'Basic T-LEAK-2'" "authorization: Bearer T-LEAK-3" "    'x-api-key', 'T-LEAK-4'" "    'other', 'sk-ant-oat01-T-LEAK-5'" "    'cookie', 'T-LEAK-6'" "    ':authority', 't-kept'"
 EOF
   x sh -c '{ printf "[Service]\nType=oneshot\nExecStart=/bin/sh /root/t-logfilter.sh\n"; grep "^LogFilterPatterns=" /etc/systemd/system/airlock-envoy.service; } > /etc/systemd/system/t-logfilter.service && systemctl daemon-reload && systemctl start t-logfilter.service' || true
   x journalctl --sync 2>/dev/null || true
