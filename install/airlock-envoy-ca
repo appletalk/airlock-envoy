@@ -204,27 +204,33 @@ ask_word() {
   IFS= read -r -u 3 a || stop "no answer (end of input)"
   [ "$a" = "$1" ] || stop "stopped (\"$a\" is not \"$1\")"
 }
-stop() {
-  echo
+# How a run that ends early left things, from what is on disk: one line, for stop (a stop at a
+# prompt, a signal) and ended (any other failure, from the exit trap).
+# installing: 0 before the install, 1 during it, 2 once the set is in place.
+state_msg() {
   case "$installing" in
-    1) echo "$1 during the install: the set may be part old, part new (airlock-envoy-ca status shows it); run airlock-envoy-ca rotate." >&2 ;;
-    2) echo "$1 after the install: the new set is in place (airlock-envoy-ca status shows it)." >&2 ;;
-    *) echo "$1 at step $stepno: nothing was installed$([ "$op" = rotate ] && echo "; the installed set is unchanged")." >&2 ;;
+    2) echo "$1 after the install: the new set is in place (airlock-envoy-ca status shows it)." ;;
+    1) if [ -e "$DIR/ca.crt" ] || compgen -G "$DIR/*.yaml" >/dev/null; then
+         echo "$1 during the install: the set may be part old, part new (airlock-envoy-ca status shows it); run airlock-envoy-ca rotate."
+       else
+         echo "$1 during the install, before anything was in place: nothing was installed; run airlock-envoy-ca mint again."
+       fi ;;
+    *) echo "$1 at step $stepno: nothing was installed$([ "$op" = rotate ] && echo "; the installed set is unchanged")." ;;
   esac
-  installing=0   # said here; the exit trap needn't say it again
-  echo "The new CA key (if one was made) is destroyed on exit." >&2
+}
+# Messages go to the stderr saved when the run began (fd 4): a signal can land while a command's
+# stderr is redirected to a file the exit trap deletes.
+stop() {
+  { echo; state_msg "$1"; echo "The new CA key (if one was made) is destroyed on exit."; } >&4 2>/dev/null || true
+  said=1
   exit 1
 }
-stepno=0 installing=0
-# installing: 0 before the install, 1 during it, 2 once the set is in place.
-# A run that fails during or after the install (an error, not a signal: stop says that).
-fail_install() {
-  if [ "$installing" = 2 ]; then
-    echo "airlock-envoy-ca: failed after the install: the new set is in place (airlock-envoy-ca status shows it)." >&2
-  else
-    echo "airlock-envoy-ca: the install failed partway: the set may be part old, part new (airlock-envoy-ca status shows it); run airlock-envoy-ca rotate." >&2
-  fi
+ended() {  # the exit trap: the key goes, leftovers go, and a failure nobody explained is explained
+  local rc=$?
+  rm -rf "$tmp"; rm -f "$DIR"/.new.*
+  [ "$rc" = 0 ] || [ "$said" = 1 ] || state_msg "airlock-envoy-ca: failed" >&4 2>/dev/null || true
 }
+stepno=0 installing=0 said=0
 step() {  # step <title> <why...>: a header, then the lines that explain it
   stepno=$((stepno + 1))
   printf '\nStep %s: %s\n' "$stepno" "$1"; shift
@@ -246,14 +252,14 @@ cmd_mint() {
   if [ "$dry" = 0 ]; then
     need_root
     getent group airlock-envoy >/dev/null || die "no airlock-envoy group: install the service first (install/install-service.sh)"
+    exec 4>&2
     { exec 3<> "$TTY"; } 2>/dev/null || die "needs a terminal to step through (--dry-run shows the steps without one)"
     exec 9> "$LOCK"; flock -n 9 || die "another mint or rotate is running"
     local state; state="$(inspect)"; state=${state%%$'\n'*}
     if [ "$op" = mint ] && [ "$state" != none ]; then die "a set is installed already ($DIR): airlock-envoy-ca rotate replaces it"; fi
     if [ "$op" = rotate ] && [ "$state" = none ]; then die "no set installed yet ($DIR): airlock-envoy-ca mint"; fi
     tmp="$(tmpdir)"
-    # shellcheck disable=SC2064  # the path now
-    trap "rc=\$?; rm -rf '$tmp'; rm -f '$DIR'/.new.*; [ \$rc = 0 ] || [ \"\$installing\" = 0 ] || fail_install" EXIT
+    trap ended EXIT
     trap 'stop interrupted' INT TERM HUP
   else
     tmp="<tmp>"

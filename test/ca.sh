@@ -9,6 +9,7 @@
 # shellcheck disable=SC2015,SC2016  # SC2016: patterns match the tool's own text
 set -u
 cd "$(dirname "$0")/.." || exit
+repo=$PWD
 command -v openssl >/dev/null || { echo "skipped: no openssl"; exit 3; }
 work="$(mktemp -d)"
 envoy_pid=""
@@ -31,14 +32,15 @@ sed -e "s#^DIR=/etc/airlock-envoy/intercept\$#DIR=$D#" \
     -e "s#^now() { date +%s; }#now() { cat $work/clock 2>/dev/null || date +%s; }#" \
     -e "s#^LOCK=/run/airlock-envoy-ca.lock #LOCK=$work/lock #" \
     -e "s#^  installing=1\$#  ls -A \"\$tmp\" > $work/at-install; stat -c '%a %n' \"\$tmp\" \"\$tmp\"/* > $work/at-install.modes; installing=1#" \
-    -e 's#^    mv -f "$new" "$DIR/$h.yaml"$#    [ -z "${FAIL_MV:-}" ] || [ "$h" != platform.claude.com ] || false\n&#' \
-    -e 's#^  installing=2$#&; [ -z "${KILL_AFTER_INSTALL:-}" ] || kill -TERM $$#' \
+    -e 's#^    mv -f "$new" "$DIR/$h.yaml"$#    [ "$h" != "${FAIL_MV:-}" ] || false\n&#' \
+    -e 's#^  installing=2$#&; [ -z "${KILL_AFTER_INSTALL:-}" ] || kill -TERM $$; [ -z "${FAIL_AFTER_INSTALL:-}" ] || false#' \
     -e 's#^    new="$(mktemp "$DIR/.new.XXXXXX")"$#&; k=$((${k:-0} + 1)); [ -z "${KILL_MID_INSTALL:-}" ] || [ "$k" != 2 ] || kill -TERM $$#' \
     install/airlock-envoy-ca > "$work/ca"
-[ "$(grep -c "$work" "$work/ca")" = 6 ] && grep -q 'FAIL_MV' "$work/ca" && grep -q 'KILL_AFTER_INSTALL' "$work/ca" && grep -q 'KILL_MID_INSTALL' "$work/ca" && grep -q '^need_root() { :; }' "$work/ca" && grep -q '^own() { :; }' "$work/ca" \
+[ "$(grep -c "$work" "$work/ca")" = 6 ] && grep -q 'FAIL_MV' "$work/ca" && grep -q 'FAIL_AFTER_INSTALL' "$work/ca" && grep -q 'KILL_MID_INSTALL' "$work/ca" && grep -q '^need_root() { :; }' "$work/ca" && grep -q '^own() { :; }' "$work/ca" \
   && grep -q 'exec 3< "$TTY"' "$work/ca" && ! grep -q '>&3$' "$work/ca" && ! grep -q 'getent group' "$work/ca" \
   || { echo "FAIL the test copy's substitutions didn't take"; exit 1; }
 ca() { bash "$work/ca" "$@"; }
+states() { grep -cE 'at step [0-9]|during the install|after the install' <<< "$1"; }
 answer() { printf '%b' "$1" > "$work/answers"; }
 shm_dirs() { find /dev/shm -maxdepth 1 -user "$(id -u)" -name 'tmp.*' 2>/dev/null | sort; }
 leaf() { sed -n 's/^    certificate_chain: { inline_string: "\(.*\)" }$/\1/p' "$D/$1.yaml" | sed 's/\\n/\n/g'; }
@@ -211,14 +213,14 @@ rm -rf "$work/old"
 cp -a "$work/set1/." "$D/"
 answer 'mint\n\nrotate\n'; out="$(KILL_MID_INSTALL=1 bash "$work/ca" rotate 2>&1)"; rc=$?
 s="$(ca status 2>&1)"
-[ "$rc" != 0 ] && [[ "$out" == *"interrupted during the install"*"run airlock-envoy-ca rotate"* ]] && [[ "$s" == *BROKEN* ]] \
+[ "$rc" != 0 ] && [[ "$out" == *"interrupted during the install"*"run airlock-envoy-ca rotate"* ]] && [ "$(states "$out")" = 1 ] && [[ "$s" == *BROKEN* ]] \
   && [ -z "$(find "$D" -name '.new.*')" ] && [ "$(shm_dirs)" = "$before" ] \
   && ok "SIGTERM with the first leaf renamed and the second's .new file made: says so, status BROKEN, no .new file or key left" || fail "killed install (rc $rc): $out / $s"
 
 # --- a signal once the new set is in place, and one at a prompt ---------------------------------
 cp -a "$work/set1/." "$D/"
 answer 'mint\n\nrotate\n'; out="$(KILL_AFTER_INSTALL=1 bash "$work/ca" rotate 2>&1)"; rc=$?
-[ "$rc" != 0 ] && [[ "$out" == *"interrupted after the install: the new set is in place"* ]] && [[ "$out" != *"unchanged"* ]] \
+[ "$rc" != 0 ] && [[ "$out" == *"interrupted after the install: the new set is in place"* ]] && [ "$(states "$out")" = 1 ] && [[ "$out" != *"unchanged"* ]] \
   && [ "$(openssl x509 -noout -fingerprint -sha256 -in "$D/ca.crt")" != "$fp1" ] && ca check >/dev/null 2>&1 \
   && ok "SIGTERM once the set is installed: says the new set is in place (it is, and whole)" || fail "signal after install (rc $rc): $out"
 cp -a "$work/set1/." "$D/"
@@ -232,6 +234,15 @@ out="$(cat "$work/prompt.out")"
 [ "$rc" != 0 ] && [[ "$out" == *"interrupted at step 1: nothing was installed; the installed set is unchanged"* ]] \
   && [ "$(openssl x509 -noout -fingerprint -sha256 -in "$D/ca.crt")" = "$fp1" ] && [ "$(shm_dirs)" = "$before" ] \
   && ok "SIGTERM at a prompt: interrupted at step 1, unchanged, no key left" || fail "signal at a prompt (rc $rc): $out"
+
+sed 's#^run() { "$@"; }#run() { [ -z "${SLOW_RUN:-}" ] || sleep 30; "$@"; }#' "$work/ca" > "$work/ca-slow"
+answer 'mint\n'; setsid env SLOW_RUN=1 bash "$work/ca-slow" rotate > "$work/slow.out" 2>&1 & pid=$!
+for _ in $(seq 100); do grep -q 'Type "mint"' "$work/slow.out" && break; sleep 0.05; done
+sleep 0.3; kill -TERM -- "-$pid"; wait "$pid"; rc=$?
+out="$(cat "$work/slow.out")"
+grep -q 'SLOW_RUN' "$work/ca-slow" && [ "$rc" != 0 ] && [[ "$out" == *"interrupted at step 1: nothing was installed; the installed set is unchanged"* ]] \
+  && [ "$(states "$out")" = 1 ] && [ "$(shm_dirs)" = "$before" ] \
+  && ok "SIGTERM while a step's command runs (its stderr to a file): the message still reaches the user" || fail "signal mid-command (rc $rc): $out"
 
 # --- broken sets ------------------------------------------------------------------------------
 cp -a "$work/set1/." "$D/"
@@ -267,11 +278,21 @@ out="$(ca status 2>&1)"
 rm -f "$D/.new.Zz9"; cp -a "$work/set1/." "$D/"
 out="$(ca mint --dry-run 2>&1)"
 [[ "$out" == *"a real mint would refuse"* ]] && ok "mint --dry-run over a set: says a real mint would refuse" || fail "dry run over a set: $out"
-answer 'mint\n\nrotate\n'; out="$(FAIL_MV=1 bash "$work/ca" rotate 2>&1)"; rc=$?
+answer 'mint\n\nrotate\n'; out="$(FAIL_MV=platform.claude.com bash "$work/ca" rotate 2>&1)"; rc=$?
 s="$(ca status 2>&1)"
-[ "$rc" != 0 ] && [[ "$out" == *"the install failed partway"*"run airlock-envoy-ca rotate"* ]] && [[ "$s" == *BROKEN* ]] \
+[ "$rc" != 0 ] && [[ "$out" == *"failed during the install: the set may be part old, part new"*"run airlock-envoy-ca rotate"* ]] && [ "$(states "$out")" = 1 ] && [[ "$s" == *BROKEN* ]] \
   && [ -z "$(find "$D" -name '.new.*')" ] && [ "$(shm_dirs)" = "$before" ] \
-  && ok "a rename failing mid-install: says the set may be mixed, no .new file or key left" || fail "failed install (rc $rc): $out / $s"
+  && ok "a rename failing mid-install: says the set may be mixed, once; no .new file or key left" || fail "failed install (rc $rc): $out / $s"
+cp -a "$work/set1/." "$D/"
+answer 'mint\n\nrotate\n'; out="$(FAIL_AFTER_INSTALL=1 bash "$work/ca" rotate 2>&1)"; rc=$?
+[ "$rc" != 0 ] && [[ "$out" == *"failed after the install: the new set is in place"* ]] && [ "$(states "$out")" = 1 ] \
+  && [ "$(openssl x509 -noout -fingerprint -sha256 -in "$D/ca.crt")" != "$fp1" ] && ca check >/dev/null 2>&1 \
+  && ok "an error once the set is in place: says it is in place, once" || fail "error after install (rc $rc): $out"
+rm -f "$D"/*
+answer 'mint\n\n\n'; out="$(FAIL_MV=api.anthropic.com bash "$work/ca" mint 2>&1)"; rc=$?
+[ "$rc" != 0 ] && [[ "$out" == *"before anything was in place: nothing was installed; run airlock-envoy-ca mint again"* ]] && [ "$(states "$out")" = 1 ] \
+  && [ -z "$(ls -A "$D")" ] && [[ "$(ca status)" == "no interception CA minted"* ]] \
+  && ok "a first mint failing at its first rename: nothing installed, mint again (not rotate)" || fail "failed first mint (rc $rc): $out"
 cp -a "$work/set1/." "$D/"
 python3 -I -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$work/admin.sock"
 out="$(ca status 2>&1)"; c="$(ca check 2>&1)"; rc=$?
@@ -296,12 +317,22 @@ guard() {  # guard <name> <sed expression on the tool> <expected text>: the muta
   rm -rf "$work/d2"; answer 'mint\n\n\n'; local out rc; out="$(bash "$work/ca-mutant" mint 2>&1)"; rc=$?
   ! cmp -s "$work/ca" "$work/ca-mutant" && [ "$rc" != 0 ] && [[ "$out" == *"$3"* ]] && [ -z "$(ls -A "$work/d2" 2>/dev/null)" ] \
     && [ "$(shm_dirs)" = "$before" ] && ok "$1: refused, nothing installed" || fail "$1 (rc $rc): $out"
+  rm -rf "$work/d2"
 }
 guard "a CA without the IP exclusions: the IP probe verifies" 's#,excluded;IP:0.0.0.0/0.0.0.0,excluded;IP:::/::"#"#' "vouched for IP:127.0.0.1"
 guard "a CA without the URI constraint: the URI probe verifies" 's#,permitted;URI:.invalid##' "vouched for URI:https://probe.example/"
 guard "a CA without the email constraint: the email probe verifies" 's#,permitted;email:.invalid##' "vouched for email:probe@probe.example"
-mkdir -p "$work/notshm"
-guard "a /dev/shm that is not a tmpfs (a plain directory)" "s#/dev/shm#$work/notshm#g" "is not a tmpfs"
+notshm=""
+for d in "$work" "$repo"; do
+  [ "$(stat -f -c %T "$d")" != tmpfs ] && [ "$(stat -f -c %T "$d")" != ramfs ] && { notshm="$(mktemp -d -p "$d" .notshm.XXXXXX)"; break; }
+done
+if [ -n "$notshm" ]; then
+  guard "a /dev/shm that is not a tmpfs (a plain directory)" \
+    "s#%T /dev/shm 2>#%T $notshm 2>#; s#mktemp -d -p /dev/shm\$#mktemp -d -p $notshm#" "is not a tmpfs"
+  rm -rf "$notshm"
+else
+  echo "skip the tmpfs guard: no directory here that isn't a tmpfs"
+fi
 sed -e 's#-extfile "$tmp/probe.ext" -extensions "$p" -out "$tmp/probe-$p.crt"; } 2>#-extfile "$tmp/probe.ext" -extensions "$p" -not_before 20200101000000Z -not_after 20200102000000Z -out "$tmp/probe-$p.crt"; } 2>#' \
     -e "s#^DIR=$D\$#DIR=$work/d2#" "$work/ca" > "$work/ca-probe-expired"
 answer 'mint\n\n\n'; out="$(bash "$work/ca-probe-expired" mint 2>&1)"; rc=$?
