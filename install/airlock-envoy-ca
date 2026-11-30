@@ -1,6 +1,7 @@
 #!/bin/bash
 # airlock-envoy-ca: the throwaway CA for intercepting a CONNECT tunnel's TLS (the built-in
-# anthropic hosts). Each run makes a new CA, name-constrained to those hosts, signs one leaf
+# anthropic hosts). Each run makes a new CA, name-constrained to exactly those names (not the
+# names under them, no IP address), proves the constraint with probes, signs one leaf
 # certificate per host, and destroys the CA key before anything is installed: no key exists
 # afterwards that could sign another certificate. The leaves (certificate and key) go to
 # Envoy's root-only store, the CA certificate beside them for the boxes to trust. A new run
@@ -16,11 +17,12 @@
 #       reads the new leaves within a second, so every box that still trusts the old CA
 #       fails its TLS check from then on, until it restarts and reads the new one
 #   airlock-envoy-ca status     as root: the set (CA fingerprint, expiry, each leaf), whether it
-#                               is whole, and which certificate Envoy serves for each host
+#                               is whole (exit 1 if not), and which certificate Envoy serves
 #   airlock-envoy-ca check      as root (airlock-envoy-ca-check.timer, daily): exit 0 fine or no
-#                               set; 1 expiring within 14 days; 2 within 3 days, expired, a
-#                               broken set, or Envoy serving another certificate. Lines carry a
-#                               journal priority under systemd
+#                               set; 1 expiring within 14 days, or Envoy's admin socket not
+#                               answering; 2 within 3 days, expired, a broken set, or Envoy
+#                               serving another certificate. Lines carry a journal priority
+#                               under systemd
 #
 # Files: /etc/airlock-envoy/intercept/ca.crt (0644; not secret), <host>.yaml (0640
 # root:airlock-envoy; the leaf and its key as an Envoy SDS secret named intercept-<host>).
@@ -38,7 +40,9 @@ usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; }
 now() { date +%s; }
 need_root() { [ "$(id -u)" = 0 ] || die "run as root"; }
 own() { chown root:airlock-envoy "$@"; }   # Envoy's group reads the leaves
-tmpdir() { mktemp -d -p /dev/shm 2>/dev/null || mktemp -d; }   # in memory where there is one
+# The CA key's directory: in memory (/dev/shm, a tmpfs), never on a disk where rm leaves it.
+tmpdir() { [ -d /dev/shm ] || die "no /dev/shm: the CA key is never written to a disk"; mktemp -d -p /dev/shm; }
+LOCK=/run/airlock-envoy-ca.lock   # one mint or rotate at a time
 
 # --- reading a set -------------------------------------------------------------------------
 # The leaf certificate out of <host>.yaml (written by install_set below, one PEM per line).
@@ -52,13 +56,18 @@ leaf_key_pub() {  # the public half of <host>.yaml's key; the key itself only pa
 end_epoch() { date -d "$(openssl x509 -noout -enddate | cut -d= -f2-)" +%s; }   # stdin: a certificate
 serial_of() { openssl x509 -noout -serial | cut -d= -f2 | tr 'A-F' 'a-f' | sed 's/^0*//'; }
 fingerprint() { openssl x509 -noout -fingerprint -sha256 -in "$1" | cut -d= -f2; }
-days_left() { echo $(( ($1 - $(now)) / 86400 )); }   # floor for the future; the past counts negative
-# Envoy's loaded certificates (admin /certs), or nothing when Envoy or its admin socket is absent.
-envoy_certs() { [ -S "$ADMIN" ] && curl -q -fsS --max-time 5 --unix-socket "$ADMIN" http://localhost/certs 2>/dev/null || true; }
+days_left() { echo $(( ($1 - $(now)) / 86400 )); }   # whole days left (0 in the last day, and just after)
+# Envoy's loaded certificates (admin /certs); nothing when there is no admin socket (Envoy not
+# running); "unreachable" when there is one and it doesn't answer (Envoy hung, or a permission
+# or sandbox problem): never mistaken for "not loaded".
+envoy_certs() {
+  [ -S "$ADMIN" ] || return 0
+  curl -q -fsS --max-time 5 --unix-socket "$ADMIN" http://localhost/certs 2>/dev/null || echo unreachable
+}
 
 # Facts about the installed set, one line each, for status and check:
 #   none | ca <fingerprint> <end epoch> | leaf <host> ok <end epoch> <serial> | leaf <host> bad <why>
-#   envoy <host> serves|other|absent | stray <file>
+#   envoy <host> serves|other|absent|unreachable | stray <file>
 inspect() {
   local h f b pem end out certs
   [ -e "$DIR/ca.crt" ] || compgen -G "$DIR/*.yaml" >/dev/null || { echo none; return; }
@@ -73,7 +82,8 @@ inspect() {
     if [ ! -f "$f" ]; then echo "leaf $h bad missing"; continue; fi
     pem="$(leaf_pem "$h")"
     if [ -z "$pem" ] || ! end="$(end_epoch <<< "$pem" 2>/dev/null)"; then echo "leaf $h bad unreadable"; continue; fi
-    if [ ! -f "$DIR/ca.crt" ] || ! out="$(openssl verify -x509_strict -purpose sslserver -verify_hostname "$h" \
+    # Dates are status's and check's to judge (an expired set is expired, not broken).
+    if [ ! -f "$DIR/ca.crt" ] || ! out="$(openssl verify -x509_strict -no_check_time -purpose sslserver -verify_hostname "$h" \
            -CAfile "$DIR/ca.crt" /dev/stdin <<< "$pem" 2>&1)"; then
       echo "leaf $h bad not-issued-by-ca.crt"; continue
     fi
@@ -81,6 +91,7 @@ inspect() {
     local serial; serial="$(serial_of <<< "$pem")"
     echo "leaf $h ok $end $serial"
     if [ -z "$certs" ]; then echo "envoy $h absent"
+    elif [ "$certs" = unreachable ]; then echo "envoy $h unreachable"
     elif grep -qiE "\"serial_number\": *\"0*$serial\"" <<< "$certs"; then echo "envoy $h serves"
     elif grep -qF "\"dns\": \"$h\"" <<< "$certs"; then echo "envoy $h other"
     else echo "envoy $h absent"; fi
@@ -112,23 +123,25 @@ cmd_status() {
                serves) printf 'envoy     %-24s serves this leaf\n' "$a" ;;
                other) printf 'envoy     %-24s serves ANOTHER certificate (an older set?)\n' "$a" ;;
                absent) printf 'envoy     %-24s not loaded (no listener intercepts, or Envoy is down)\n' "$a" ;;
+               unreachable) printf 'envoy     %-24s UNKNOWN: the admin socket %s does not answer\n' "$a" "$ADMIN" ;;
              esac ;;
       stray) echo "stray     $DIR/$a (not part of a set; an interrupted run? remove it)" ;;
     esac
   done < <(inspect)
-  [ "$broken" = 0 ] || echo "The set is broken: $ROTATE_HINT"
+  [ -z "$soonest" ] || [ "$soonest" -gt "$(now)" ] || echo "The set has EXPIRED: $ROTATE_HINT"
+  [ "$broken" = 0 ] || { echo "The set is broken: $ROTATE_HINT"; return 1; }
 }
 
 cmd_check() {
   need_root
-  local kind a b c _ soonest="" problems=() other=()
+  local kind a b c _ soonest="" problems=() other=() unreachable=0
   while read -r kind a b c _; do
     case "$kind" in
       none) say 6 "no interception CA minted: nothing to check"; return 0 ;;
       ca) if [ "$a" = missing ]; then problems+=("ca.crt missing"); else soonest=$b; fi ;;
       leaf) if [ "$b" = ok ]; then { [ -n "$soonest" ] && [ "$soonest" -le "$c" ]; } || soonest=$c
             else problems+=("leaf $a: $c"); fi ;;
-      envoy) [ "$b" != other ] || other+=("$a") ;;
+      envoy) [ "$b" != other ] || other+=("$a"); [ "$b" != unreachable ] || unreachable=1 ;;
       stray) ;;
     esac
   done < <(inspect)
@@ -138,7 +151,8 @@ cmd_check() {
   if [ ${#other[@]} -gt 0 ]; then
     say 2 "Envoy serves another certificate than the installed set for ${other[*]} (sudo airlock-envoy-ca status)"; return 2
   fi
-  local left; left="$(days_left "$soonest")"
+  local left; left="$(days_left "$soonest")" rc=0
+  [ "$unreachable" = 0 ] || { say 4 "Envoy's admin socket ($ADMIN) does not answer: what Envoy serves is unknown"; rc=1; }
   local when; when="$(date -u -d "@$soonest" '+%Y-%m-%d %H:%M:%S UTC')"
   if [ "$soonest" -le "$(now)" ]; then
     say 2 "interception CA EXPIRED at $when: every intercepted connection fails. $ROTATE_HINT"; return 2
@@ -148,6 +162,7 @@ cmd_check() {
     say 4 "interception CA expires in $left days ($when): $ROTATE_HINT"; return 1
   fi
   say 6 "interception CA valid until $when ($left days)"
+  return "$rc"
 }
 # A line with its journal priority when stdout is the journal (systemd's SyslogLevelPrefix).
 say() { if [ -n "${JOURNAL_STREAM:-}" ]; then printf '<%s>%s\n' "$1" "$2"; else printf '%s\n' "$2"; fi; }
@@ -155,10 +170,11 @@ say() { if [ -n "${JOURNAL_STREAM:-}" ]; then printf '<%s>%s\n' "$1" "$2"; else 
 # --- minting -------------------------------------------------------------------------------
 # A step's commands are written once, as "$X <command...>": with X=show they are printed (the
 # pause before the step, and --dry-run), with X=run they run.
+SAFE='^[A-Za-z0-9_./:=,@+$-]+$'   # printed bare; the rest quoted
 show() {
   local a out="   "
   for a in "$@"; do
-    if [[ "$a" =~ ^[A-Za-z0-9_./:=,@+-]+$ ]]; then out+=" $a"; else out+=" '${a//\'/\'\\\'\'}'"; fi
+    if [[ "$a" =~ $SAFE ]]; then out+=" $a"; else out+=" '${a//\'/\'\\\'\'}'"; fi
   done
   printf '%s\n' "$out"
 }
@@ -169,63 +185,77 @@ ask_enter() {
   local a
   [ "$dry" = 0 ] || return 0
   printf '%s' "  Enter to continue, anything else stops: " >&3
-  read -r -u 3 a || stop "no answer (end of input)"
+  IFS= read -r -u 3 a || stop "no answer (end of input)"
   [ -z "$a" ] || stop "stopped"
 }
 ask_word() {
   local a
   [ "$dry" = 0 ] || return 0
   printf '%s' "  Type \"$1\" to do this, anything else stops: " >&3
-  read -r -u 3 a || stop "no answer (end of input)"
+  IFS= read -r -u 3 a || stop "no answer (end of input)"
   [ "$a" = "$1" ] || stop "stopped (\"$a\" is not \"$1\")"
 }
 stop() {
   echo
-  echo "$1 before step $stepno: nothing was installed$([ "$op" = rotate ] && echo "; the installed set is unchanged")." >&2
+  if [ "$installing" = 1 ]; then
+    echo "$1 during the install: the set may be part old, part new (airlock-envoy-ca status shows it); run airlock-envoy-ca rotate." >&2
+  else
+    echo "$1 before step $stepno: nothing was installed$([ "$op" = rotate ] && echo "; the installed set is unchanged")." >&2
+  fi
   echo "The new CA key (if one was made) is destroyed on exit." >&2
   exit 1
 }
-stepno=0
+stepno=0 installing=0
 step() {  # step <title> <why...>: a header, then the lines that explain it
   stepno=$((stepno + 1))
   printf '\nStep %s: %s\n' "$stepno" "$1"; shift
   local l; for l in "$@"; do printf '  %s\n' "$l"; done
+}
+# ext_section <name> <SAN>: a leaf's extensions (and the probes', which differ in the name only).
+# Key identifiers set explicitly: strict verifiers (Python 3.13+) refuse a leaf without an
+# authority key identifier, and some openssl releases add none on their own.
+ext_section() {
+  printf '[%s]\nsubjectAltName=%s\nextendedKeyUsage=serverAuth\nkeyUsage=critical,digitalSignature\n' "$1" "$2"
+  printf 'basicConstraints=critical,CA:FALSE\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid:always\n'
 }
 
 op="" dry=0 days=90
 cmd_mint() {
   [[ "$days" =~ ^[1-9][0-9]{0,2}$ ]] && [ "$days" -le 397 ] || die "--days: 1 to 397"
   command -v openssl >/dev/null || die "needs openssl"
-  local h l
+  local h l p
   if [ "$dry" = 0 ]; then
     need_root
     getent group airlock-envoy >/dev/null || die "no airlock-envoy group: install the service first (install/install-service.sh)"
     { exec 3<> "$TTY"; } 2>/dev/null || die "needs a terminal to step through (--dry-run shows the steps without one)"
-    install -d -m 0750 "$DIR"; own "$DIR"
+    exec 9> "$LOCK"; flock -n 9 || die "another mint or rotate is running"
     local state; state="$(inspect)"; state=${state%%$'\n'*}
     if [ "$op" = mint ] && [ "$state" != none ]; then die "a set is installed already ($DIR): airlock-envoy-ca rotate replaces it"; fi
     if [ "$op" = rotate ] && [ "$state" = none ]; then die "no set installed yet ($DIR): airlock-envoy-ca mint"; fi
     tmp="$(tmpdir)"
     # shellcheck disable=SC2064  # the path now
     trap "rm -rf '$tmp'; rm -f '$DIR'/.new.*" EXIT
+    trap 'stop interrupted' INT TERM HUP
   else
     tmp="<tmp>"
   fi
   local stamp; stamp="$(date -u +%Y%m%dT%H%M%SZ)"
-  local constraints="" alt=""
-  for h in "${HOSTS[@]}"; do constraints+=",permitted;DNS:$h"; done
-  cat <<EOF
+  # Each host exactly: permitted covers the name and every name under it, so the names under it
+  # are excluded again (".<host>": subdomains only).
+  local constraints="" alt="" probes=""
+  for h in "${HOSTS[@]}"; do constraints+=",permitted;DNS:$h,excluded;DNS:.$h"; done
+  cat <<INTRO
 airlock-envoy-ca $op$([ "$dry" = 1 ] && echo " (dry run: nothing runs, nothing changes)")
 
 What this makes: a new certificate authority (CA) valid $days days, allowed to vouch only for
-${HOSTS[*]} (a name constraint every TLS client checks; IP addresses
-excluded), and one certificate per host, signed by it. Envoy presents those to the boxes in
-place of the real hosts' certificates, reads their requests, and makes its own verified TLS
-connection to the real host. The boxes trust this CA (NODE_EXTRA_CA_CERTS, for Claude Code only),
-nothing else does. The CA's private key lives only in $tmp (in memory where possible) and is
-deleted before anything is installed, so no one, root included, can sign another certificate
-with it. A new set means a new run of this command.
-EOF
+the names ${HOSTS[*]} (a name constraint every TLS client
+checks; names under them and IP addresses excluded), and one certificate per host, signed by it.
+Envoy presents those to the boxes in place of the real hosts' certificates, reads their
+requests, and makes its own verified TLS connection to the real host. The boxes trust this CA
+(NODE_EXTRA_CA_CERTS, for Claude Code only), nothing else does. The CA's private key lives only
+in $tmp (memory) and is deleted before anything is installed, so no one, root included, can
+sign another certificate with it. A new set means a new run of this command.
+INTRO
   # Step 1: the CA.
   ca_cmds() {
     $X openssl req -x509 -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -sha256 -nodes \
@@ -247,21 +277,16 @@ EOF
   local -A serial=()
   for h in "${HOSTS[@]}"; do
     if [ "$dry" = 1 ]; then serial[$h]='0x<random 128 bits>'; else serial[$h]="0x$(openssl rand -hex 16)"; fi
+    alt+="$(ext_section "$h" "DNS:$h")"$'\n'
   done
   leaf_cmds() {
     for h in "${HOSTS[@]}"; do
       $X openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -sha256 -nodes \
-        -keyout "$tmp/$h.key" -out "$tmp/$h.csr" -subj "/CN=$h"
+        -keyout "$tmp/$h.key" -out "$tmp/$h.csr" -subj "/CN=$h" || return
       $X openssl x509 -req -sha256 -in "$tmp/$h.csr" -CA "$tmp/ca.crt" -CAkey "$tmp/ca.key" \
-        -set_serial "${serial[$h]}" -days "$days" -extfile "$tmp/leaf.ext" -extensions "$h" -out "$tmp/$h.crt"
+        -set_serial "${serial[$h]}" -days "$days" -extfile "$tmp/leaf.ext" -extensions "$h" -out "$tmp/$h.crt" || return
     done
   }
-  for h in "${HOSTS[@]}"; do
-    # Key identifiers set explicitly: strict verifiers (Python 3.13+) refuse a leaf without an
-    # authority key identifier, and some openssl releases add none on their own.
-    alt+="[$h]"$'\n'"subjectAltName=DNS:$h"$'\n'"extendedKeyUsage=serverAuth"$'\n'"keyUsage=critical,digitalSignature"$'\n'
-    alt+="basicConstraints=critical,CA:FALSE"$'\n'"subjectKeyIdentifier=hash"$'\n'"authorityKeyIdentifier=keyid:always"$'\n'
-  done
   step "a certificate per host, signed by the CA" \
     "For each host its own P-256 key, a request, and the CA's signature: the name as the only" \
     "subject alternative name, server authentication only, a random serial. $tmp/leaf.ext holds:"
@@ -273,48 +298,69 @@ EOF
   fi
 
   # Step 3: prove the set, and that the constraint holds, with the real CA key still there.
+  # Three probes with the leaves' extensions, so the name is the only thing that can fail them:
+  # a name outside, a name under a host, an IP address. Each must fail for its name.
+  local -A probe=([outside]="DNS:probe.invalid" [under]="DNS:probe.${HOSTS[0]}" [ip]="IP:127.0.0.1")
+  for p in outside under ip; do probes+="$(ext_section "$p" "${probe[$p]}")"$'\n'; done
   check_cmds() {
     for h in "${HOSTS[@]}"; do
-      $X openssl verify -x509_strict -purpose sslserver -verify_hostname "$h" -CAfile "$tmp/ca.crt" "$tmp/$h.crt"
+      $X openssl verify -x509_strict -purpose sslserver -verify_hostname "$h" -CAfile "$tmp/ca.crt" "$tmp/$h.crt" || return
+      $X openssl x509 -noout -pubkey -in "$tmp/$h.crt" || return
+      $X openssl pkey -pubout -in "$tmp/$h.key" || return
     done
-    $X openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$tmp/probe.key" \
-      -out "$tmp/probe.csr" -subj "/CN=probe.invalid"
-    $X openssl x509 -req -in "$tmp/probe.csr" -CA "$tmp/ca.crt" -CAkey "$tmp/ca.key" -days 1 \
-      -extfile "$tmp/probe.ext" -out "$tmp/probe.crt"
-    $X openssl verify -x509_strict -CAfile "$tmp/ca.crt" "$tmp/probe.crt"   # must FAIL
+    for p in outside under ip; do
+      $X openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -sha256 -nodes -keyout "$tmp/probe-$p.key" \
+        -out "$tmp/probe-$p.csr" -subj "/CN=probe" || return
+      $X openssl x509 -req -sha256 -in "$tmp/probe-$p.csr" -CA "$tmp/ca.crt" -CAkey "$tmp/ca.key" -days 1 \
+        -extfile "$tmp/probe.ext" -extensions "$p" -out "$tmp/probe-$p.crt" || return
+    done
   }
-  step "check the set (no pause: reads only)" \
+  step "check the set (no pause: signs only throwaway probes)" \
     "Each certificate verifies against the new CA for its host name (strict mode, as Python" \
-    "3.13+ does), its key matches it, and a probe certificate the CA signs for a name outside" \
-    "the constraint (probe.invalid, plus 127.0.0.1) fails verification: the CA cannot vouch for" \
-    "anything else, even while its key exists. The probe is deleted with the key."
+    "3.13+ does) and its key matches it (the two public keys printed are the same). Then the CA" \
+    "signs three probes, alike but for the name, and each must fail verification with a" \
+    "name-constraint violation: ${probe[outside]}, ${probe[under]}, ${probe[ip]}. So the CA" \
+    "cannot vouch for anything else, even while its key exists. The probes go with the key." \
+    "$tmp/probe.ext holds:"
+  while IFS= read -r l; do printf '      %s\n' "$l"; done <<< "${probes%$'\n'}"
   X=show check_cmds
+  for p in outside under ip; do show openssl verify -x509_strict -CAfile "$tmp/ca.crt" "$tmp/probe-$p.crt"; done
   if [ "$dry" = 0 ]; then
-    printf 'subjectAltName=DNS:probe.invalid,IP:127.0.0.1\n' > "$tmp/probe.ext"
+    printf '%s' "$probes" > "$tmp/probe.ext"
     for h in "${HOSTS[@]}"; do
       openssl verify -x509_strict -purpose sslserver -verify_hostname "$h" -CAfile "$tmp/ca.crt" "$tmp/$h.crt" >/dev/null 2>"$tmp/err" \
         || { head -5 "$tmp/err" >&2; die "the new certificate for $h does not verify"; }
       [ "$(openssl x509 -noout -pubkey -in "$tmp/$h.crt")" = "$(openssl pkey -pubout -in "$tmp/$h.key")" ] \
         || die "the new key for $h does not match its certificate"
     done
-    if ! { openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$tmp/probe.key" \
-             -out "$tmp/probe.csr" -subj "/CN=probe.invalid" \
-           && openssl x509 -req -in "$tmp/probe.csr" -CA "$tmp/ca.crt" -CAkey "$tmp/ca.key" -days 1 \
-             -extfile "$tmp/probe.ext" -out "$tmp/probe.crt"; } 2>"$tmp/err"; then
-      head -5 "$tmp/err" >&2; die "signing the probe failed"
-    fi
-    if openssl verify -x509_strict -CAfile "$tmp/ca.crt" "$tmp/probe.crt" >/dev/null 2>&1; then
-      die "the CA vouched for a name outside its constraint (probe.invalid): not installed"
-    fi
-    echo "  ok: ${#HOSTS[@]} certificates verify, the probe outside the constraint is refused"
+    local v errs
+    for p in outside under ip; do
+      { openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -sha256 -nodes -keyout "$tmp/probe-$p.key" \
+          -out "$tmp/probe-$p.csr" -subj "/CN=probe" \
+        && openssl x509 -req -sha256 -in "$tmp/probe-$p.csr" -CA "$tmp/ca.crt" -CAkey "$tmp/ca.key" -days 1 \
+          -extfile "$tmp/probe.ext" -extensions "$p" -out "$tmp/probe-$p.crt"; } 2>"$tmp/err" \
+        || { head -5 "$tmp/err" >&2; die "signing the probe for ${probe[$p]} failed"; }
+      if v="$(openssl verify -x509_strict -CAfile "$tmp/ca.crt" "$tmp/probe-$p.crt" 2>&1)"; then
+        die "the CA vouched for ${probe[$p]}, outside its constraint: not installed"
+      fi
+      # Every error openssl reports (it lists them all) must be a name-constraint one: 47
+      # permitted or 48 excluded subtree violation; anything else means the probe proves nothing.
+      errs="$(sed -n 's/^error \([0-9]*\) at .*/\1/p' <<< "$v" | sort -u | tr '\n' ' ')"
+      [[ "$errs" =~ ^(4[78]\ )+$ ]] \
+        || die "the probe for ${probe[$p]} failed for another reason than its name, so it proves nothing: $(head -2 <<< "$v" | tr '\n' ' ')"
+    done
+    echo "  ok: ${#HOSTS[@]} certificates verify; the probes for ${probe[outside]}, ${probe[under]} and ${probe[ip]} fail on the name constraint"
   fi
 
   # Step 4: the CA key goes, before anything is installed.
   step "destroy the CA key (no pause)" \
     "From here on nothing can sign a certificate with this CA. A stop or failure before this" \
     "point destroys it as well (the temporary directory is removed on exit)."
-  show rm -f "$tmp/ca.key" "$tmp/probe.key"
-  [ "$dry" = 1 ] || { rm -f "$tmp/ca.key" "$tmp/probe.key"; [ ! -e "$tmp/ca.key" ] || die "could not remove $tmp/ca.key"; }
+  show rm -f "$tmp/ca.key" "$tmp/probe-outside.key" "$tmp/probe-under.key" "$tmp/probe-ip.key"
+  if [ "$dry" = 0 ]; then
+    rm -f "$tmp/ca.key" "$tmp"/probe-*.key
+    [ ! -e "$tmp/ca.key" ] || die "could not remove $tmp/ca.key"
+  fi
 
   # Step 5: install.
   local fp="<fingerprint>"
@@ -322,20 +368,29 @@ EOF
   if [ "$op" = rotate ]; then
     step "install, replacing the current set" \
       "Writes $DIR/<host>.yaml (the certificate and its key, the Envoy SDS secret" \
-      "intercept-<host>, root:airlock-envoy 0640) and $DIR/ca.crt (0644)," \
+      "intercept-<host>, root:airlock-envoy 0640), then $DIR/ca.crt (0644)," \
       "each by an atomic rename. Envoy reads the new certificates within a second: every box" \
       "of an intercepting listener fails its TLS check to these hosts from then on, until it is" \
       "restarted with the new CA. The old set is gone afterwards (its CA key already was)."
   else
     step "install" \
       "Writes $DIR/<host>.yaml (the certificate and its key, the Envoy SDS secret" \
-      "intercept-<host>, root:airlock-envoy 0640) and $DIR/ca.crt (0644), each by an" \
+      "intercept-<host>, root:airlock-envoy 0640), then $DIR/ca.crt (0644), each by an" \
       "atomic rename. Nothing uses them until a listener intercepts (site file)."
   fi
-  printf '    write %s/<host>.yaml for: %s; then %s/ca.crt (sha256 %s)\n' "$DIR" "${HOSTS[*]}" "$DIR" "$fp"
+  show install -d -m 0750 "$DIR"; show chown root:airlock-envoy "$DIR"
+  for h in "${HOSTS[@]}"; do
+    printf '    %s\n' "new=\$(mktemp $DIR/.new.XXXXXX); write $tmp/$h.crt and $tmp/$h.key into it as the SDS secret intercept-$h"
+    show chown root:airlock-envoy "\$new"; show chmod 0640 "\$new"; show mv -f "\$new" "$DIR/$h.yaml"
+  done
+  printf '    %s\n' "new=\$(mktemp $DIR/.new.XXXXXX); copy $tmp/ca.crt (sha256 $fp) into it"
+  show chown root:airlock-envoy "\$new"; show chmod 0644 "\$new"; show mv -f "\$new" "$DIR/ca.crt"
   if [ "$op" = rotate ]; then ask_word rotate; else ask_enter; fi
   if [ "$dry" = 1 ]; then echo; echo "Dry run: nothing was made or changed."; return 0; fi
+  install -d -m 0750 "$DIR"; own "$DIR"
+  installing=1
   install_set "$fp"
+  installing=0
   rm -rf "$tmp"
   echo
   echo "Installed: CA sha256 $fp"
