@@ -84,8 +84,8 @@ ok(why('{"model":"m","messages":[{"content":[{"type":"document","source":[{"type
 -- the escaping budget: past it, unreadable; a real-looking body with escapes in values passes
 do
   local keys = {}
-  for k = 1, 7000 do keys[k] = '"' .. esc("k" .. k % 10) .. '":1' end
-  ok(why("{" .. table.concat(keys, ",") .. "}") == "unreadable", "over 64 KiB of escaped keys: unreadable")
+  for k = 1, 9000 do keys[k] = '"' .. esc("k" .. k % 10) .. '":1' end
+  ok(why("{" .. table.concat(keys, ",") .. "}") == "unreadable", "over 16384 escapes decoded in keys: unreadable")
   local msgs = {}
   for k = 1, 2000 do msgs[k] = '{"role":"user","content":"line\\n\\t\\"quoted\\" \\u00e9 ' .. k .. '"}' end
   ok(why('{"model":"m","messages":[' .. table.concat(msgs, ",") .. ']}') == "pass", "escapes in 2000 message values cost nothing against the budget")
@@ -114,9 +114,19 @@ do
   local unit = '{"type":"a"},'
   local objs = '{"a":[' .. string.rep(unit, math.floor((T.MAX_BODY - 16) / #unit)) .. '0]}'
   local esc = '{"' .. string.rep("\\u0041", math.floor((T.MAX_BODY - 16) / 6)) .. '":1}'
-  local t1, t2 = timed(objs), timed(esc)
-  ok(t1 < 1.5, string.format("16 MiB of small objects: %.2f s (the value cap stops it)", t1))
-  ok(t2 < 1.5, string.format("a 16 MiB escaped key: %.2f s (not decoded)", t2))
+  local quotes = '{"m":"' .. string.rep('\\"', math.floor((T.MAX_BODY - 16) / 2)) .. '"}'
+  local runs = '{"m":"' .. string.rep(string.rep("\\", 62) .. 'a\\"', math.floor((T.MAX_BODY - 16) / 66)) .. '"}'
+  -- a conversation whose tool result holds a JSON text: escaped quotes all through it
+  local inner = string.rep('{\\"id\\":\\"x\\",\\"v\\":[1,2,3],\\"s\\":\\"text\\"},', 20000)
+  local results = {}
+  for k = 1, 20 do results[k] = '{"type":"tool_result","tool_use_id":"t' .. k .. '","content":"[' .. inner .. '0]"}' end
+  local convo = '{"model":"m","messages":[{"role":"user","content":[' .. table.concat(results, ",") .. ']}]}'
+  for _, c in ipairs({ { "16 MiB of small objects (the value cap stops it)", objs }, { "a 16 MiB escaped key (not decoded)", esc },
+                       { "a 16 MiB string of escaped quotes", quotes }, { "16 MiB of backslash runs and escaped quotes", runs },
+                       { string.format("a %.0f MiB conversation with JSON in its tool results", #convo / 1048576), convo } }) do
+    local t = timed(c[2])
+    ok(t < 0.6, string.format("%s: %.2f s", c[1], t))
+  end
 end
 
 -- ---- paths ------------------------------------------------------------------------------------
@@ -192,8 +202,10 @@ r, dm = handle({ body = '{"model":"m"}', throw = true, paths = "log", content = 
 ok(r and r.status == "400" and dm["airlock.intercept:refused"] == "check-error", "an error in the check refuses (fail closed)")
 r, dm = handle({ body = '{"model":"m"}', throw = true, paths = "log", content = "log" })
 ok(r and dm["airlock.intercept:refused"] == "check-error", "an error refuses even with content on log")
-r, dm = handle({ body = "x", enc = "gzip" })
-ok(r and dm["airlock.intercept:refused"] == "encoded-body", "a compressed body refused")
+for _, e in ipairs({ "gzip", "br", "deflate", "zstd", "Identity, gzip" }) do
+  r, dm = handle({ body = "x", enc = e })
+  ok(r and dm["airlock.intercept:refused"] == "encoded-body", "a body with content-encoding " .. e .. " refused")
+end
 r, dm = handle({ body = "not json" })
 ok(r and dm["airlock.intercept:refused"] == "unreadable-body", "an unreadable body refused")
 r, dm = handle({ method = "GET", path = "/api/hello", body = '{"a":1}' })

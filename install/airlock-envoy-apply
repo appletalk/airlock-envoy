@@ -2085,7 +2085,9 @@ EOF
             - name: "$h"
               domains: ["$h", "$h:443"]
               routes:
-              # No upgrades: a WebSocket's frames would not be read (the lab saw none).
+              # No upgrades: a WebSocket's frames would not be read (the lab saw none). Envoy itself
+              # answers an upgrade it isn't set up for (403) before this route, and drops an h2c
+              # upgrade header (the request goes on as plain HTTP/1.1, checked); this is the backstop.
               - name: no-upgrade
                 match: { prefix: "/", headers: [{ name: upgrade, present_match: true }] }
                 direct_response: { status: 400, body: { inline_string: "{\\"type\\":\\"error\\",\\"error\\":{\\"type\\":\\"invalid_request_error\\",\\"message\\":\\"airlock-envoy: upgrades are refused here\\"}}" } }

@@ -235,18 +235,24 @@ intercept agent-web anthropic prepare
 - **The endpoint list is a first draft** from one lab run. Leave `paths` on `log` until the
   log shows what a week of real use needs, then `enforce`.
 - `platform.claude.com` is open for `/v1/oauth/` only, and its bodies (the login exchange) are
-  never read. Each tunnel answers for its own host only (421), and upgrades are refused.
+  never read. Each tunnel answers for its own host only (421), and WebSocket upgrades are
+  refused (an `h2c` upgrade header is dropped; the request goes on as HTTP/1.1, checked).
 - **No other way to Anthropic** on an intercepting listener: apply refuses other entries under
   `anthropic.com`, `claude.com` and `claude.ai` (or the two hosts on another port) there, and
-  its `web` profile refuses those names as server names. An Anthropic address given as an IP
-  entry, or a site fronting for Anthropic, can't be recognised: don't list one.
+  its `web` profile refuses those names as server names. Addresses are another matter: through
+  `web` a box can use a name of its own that resolves to Anthropic's servers. Add Anthropic's
+  published inbound address ranges (its API docs list them) to `internal-net` (web then refuses them for every listener; the
+  `@anthropic` tunnels are unaffected). An Anthropic address given as an IP entry, or a site
+  fronting for Anthropic, can't be recognised either: don't list one.
 - **Bounds**, per intercepting listener: the box's side is HTTP/1.1 only (Claude Code's own
   choice; HTTP/2 would let one connection hold many requests), a request up to 16 MiB arriving
   whole within a minute, 16 connections per host, idle ones closed after a minute: at most
-  256 MiB held per listener. Nothing acts site-wide, so one box's load doesn't make another
+  256 MiB of requests held per listener, plus the check's own copies of the body it reads (up
+  to about twice the body, per worker thread, until Lua collects them). Nothing acts site-wide, so one box's load doesn't make another
   listener refuse. The check runs on Envoy's worker threads, which every listener shares: the
-  worst body costs about a third of a second of one, so a box sending such bodies on all 16
-  connections can slow other listeners while it does. The unit's `MemoryMax` (4G) is the host's
+  worst 16 MiB body costs about a third of a second of one (measured with the compiler off, as
+  in Envoy), so a box sending such bodies on all 16 connections can slow other listeners while
+  it does. The unit's `MemoryMax` (4G) is the host's
   backstop.
 
 ### Applying
