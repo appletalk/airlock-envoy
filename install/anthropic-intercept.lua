@@ -44,8 +44,10 @@ local find, sub, byte, char, floor, lower, match = string.find, string.sub, stri
 
 -- Bounds on the work one request can cause (the check runs on Envoy's worker threads, which
 -- every listener shares): 16 MiB a request, the nesting, the values walked, and the decoding
--- below, and strings skipped in a masked copy (one gsub, in C); a worst-case body costs about a
--- third of a second of one worker (JIT off, measured by test/anthropic-intercept-check.lua). Envoy's buffer limit on the listener (the same size)
+-- below (every key and value counts), and strings skipped in a masked copy (one gsub, in C); a
+-- worst-case 16 MiB body costs under half a second of one worker (JIT off, measured by
+-- test/anthropic-intercept-check.lua), and its copies (the body read, the masked copy) about
+-- three times its size until Lua collects them. Envoy's buffer limit on the listener (the same size)
 -- stops a larger body first, with 413.
 M.MAX_BODY = 16777216
 M.MAX_DEPTH = 256
@@ -160,7 +162,12 @@ M.read_string = read_string   -- for the unit test
 -- The reach-out rule a type trips, or nil.
 function M.verdict_for_type(t, parent)
   t = lower(t)
-  t = match(t, "^%s*(.-)%s*$")
+  -- trimmed with anchored searches (a pattern with .- and %s*$ is quadratic in the value)
+  local a = find(t, "%S")
+  if not a then return nil end
+  local e = #t
+  while e > a and find(t, "^%s", e) do e = e - 1 end
+  t = sub(t, a, e)
   if (find(t, "^web_search") or find(t, "^web_fetch")) and not find(t, "_tool_result$") then return "server-web-tool" end
   if find(t, "^mcp") then return "mcp" end
   if find(t, "^agent_toolset") then return "agent-toolset" end
@@ -214,6 +221,8 @@ walk = function(s, i, depth, ctx, tools_entry, parent)
       if byte(s, i) ~= 34 then error("key expected") end
       local key
       key, i = read_key(s, i)
+      ctx.n = ctx.n + 1   -- every key counts, also those whose value isn't walked (type, model)
+      if ctx.n > M.MAX_VALUES then error("too many values") end
       i = ws(s, i)
       if byte(s, i) ~= 58 then error("colon expected") end
       i = ws(s, i + 1)
@@ -225,7 +234,7 @@ walk = function(s, i, depth, ctx, tools_entry, parent)
         local v
         v, i = read_string(s, i)
         trip(ctx, M.verdict_for_type(v, parent), v)
-        if tools_entry then ctx.types[#ctx.types + 1] = v end
+        if tools_entry and #ctx.types < 32 then ctx.types[#ctx.types + 1] = v end
       elseif depth == 1 and key == "model" and byte(s, i) == 34 then
         -- The model, for the log (Envoy's json_to_metadata would parse the whole body in memory
         -- first, unbounded).

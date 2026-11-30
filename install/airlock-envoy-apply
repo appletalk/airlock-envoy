@@ -2158,7 +2158,8 @@ EOF
     type: LOGICAL_DNS
     dns_lookup_family: V4_PREFERRED
     connect_timeout: 10s
-    per_connection_buffer_limit_bytes: $ICEPT_MAX_BODY
+    # Envoy's default buffer (1 MiB) toward the host: the request is streamed on from the check's
+    # copy, and an answer the box stops reading is held back here, not piled up.
     typed_extension_protocol_options:
       envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
         "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions

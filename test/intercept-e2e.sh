@@ -23,6 +23,10 @@ ok()   { echo "ok   $1"; }
 fail() { echo "FAIL $1"; fails=$((fails+1)); }
 PXA=18301 PXE=18302 PXP=18303 PXW=18304
 TOKEN="Bearer sk-ant-oat01-FAKETOKEN-0123456789abcdefghijklmnopqrstuvwxyz"
+# Its ports must be free: a bridge that can't bind would leave the requests to whatever holds them.
+for port in $PXA $PXE $PXP $PXW 18397 18398 18399; do
+  if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then echo "FAIL port $port is in use (another run of this suite?)"; exit 1; fi
+done
 cd "$work" || exit
 
 # The interception certificates, made by airlock-envoy-ca (its paths moved here, as test/ca.sh does).

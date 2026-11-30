@@ -247,12 +247,13 @@ intercept agent-web anthropic prepare
 - **Bounds**, per intercepting listener: the box's side is HTTP/1.1 only (Claude Code's own
   choice; HTTP/2 would let one connection hold many requests), a request up to 16 MiB arriving
   whole within a minute, 16 connections per host, idle ones closed after a minute: at most
-  256 MiB of requests held per listener, plus the check's own copies of the body it reads (up
-  to about twice the body, per worker thread, until Lua collects them). Nothing acts site-wide, so one box's load doesn't make another
+  256 MiB of requests held per listener, plus the check's own copies of the body it reads (about
+  three times the body, per worker thread, until Lua collects them). Answers are streamed, with
+  at most 1 MiB held back per connection when a box stops reading. Nothing acts site-wide, so one box's load doesn't make another
   listener refuse. The check runs on Envoy's worker threads, which every listener shares: the
-  worst 16 MiB body costs about a third of a second of one (measured with the compiler off, as
-  in Envoy), so a box sending such bodies on all 16 connections can slow other listeners while
-  it does. The unit's `MemoryMax` (4G) is the host's
+  worst 16 MiB body costs under half a second of one (measured with the compiler off, as in
+  Envoy), so a box sending such bodies on all 16 connections can slow other listeners while it
+  does. The unit's `MemoryMax` (4G) is the host's
   backstop.
 
 ### Applying

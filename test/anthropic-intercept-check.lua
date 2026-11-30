@@ -56,8 +56,9 @@ end
 do
   local save = T.MAX_VALUES
   T.MAX_VALUES = 1000
-  ok(why('{"a":[' .. string.rep("0,", 997) .. '0]}') == "pass", "a body at the value cap passes")
-  ok(why('{"a":[' .. string.rep("0,", 998) .. '0]}') == "unreadable", "a body over the value cap is unreadable")
+  -- the object, its key, the array and the numbers: 1 + 1 + 1 + 997 = 1000
+  ok(why('{"a":[' .. string.rep("0,", 996) .. '0]}') == "pass", "a body at the value cap passes")
+  ok(why('{"a":[' .. string.rep("0,", 997) .. '0]}') == "unreadable", "a body over the value cap is unreadable")
   T.MAX_VALUES = save
 end
 do
@@ -65,6 +66,11 @@ do
   ok(ctx.count == 3 and ctx.types[1] == "bash_20250124" and ctx.types[2] == "text_editor_20250728", "the top-level tools counted, their types kept")
 end
 
+-- what the walk validates: commas, colons, escapes in what it decodes
+for _, b in ipairs({ '{"a":1 "b":2}', '{"a" 1}', '{"a":[1 2]}', '{"\\u00zz":1}', '{"type":"\\u12"}' }) do
+  ok(why(b) == "unreadable", "malformed, refused: " .. b)
+end
+ok(why('{"tools":[{"type":"  web_search_20250305\\t "}]}') == "server-web-tool", "a web tool type padded with spaces and a tab: still a web tool")
 -- the decoding bounds, the model and stream for the log
 ok(why('{"' .. string.rep("a", 200) .. '":1,"model":"m"}') == "pass", "a long key: skipped, not decoded")
 ok(why('{"model":"m","tools":[{"type":"web_search_' .. string.rep("x", 300) .. '","name":"w"}]}') == "unreadable", "an overlong type value: unreadable")
@@ -123,7 +129,11 @@ do
   local convo = '{"model":"m","messages":[{"role":"user","content":[' .. table.concat(results, ",") .. ']}]}'
   for _, c in ipairs({ { "16 MiB of small objects (the value cap stops it)", objs }, { "a 16 MiB escaped key (not decoded)", esc },
                        { "a 16 MiB string of escaped quotes", quotes }, { "16 MiB of backslash runs and escaped quotes", runs },
-                       { string.format("a %.0f MiB conversation with JSON in its tool results", #convo / 1048576), convo } }) do
+                       { string.format("a %.0f MiB conversation with JSON in its tool results", #convo / 1048576), convo },
+                       { "16 MiB of repeated type keys", '{"x":{' .. string.rep('"type":"a",', math.floor((T.MAX_BODY - 32) / 11)) .. '"z":0}}' },
+                       { "16 MiB of tools with types", '{"tools":[' .. string.rep('{"type":"a"},', math.floor((T.MAX_BODY - 32) / 13)) .. '0]}' },
+                       { "16 MiB of space-padded type values", '{"x":{' .. string.rep('"type":"a' .. string.rep(" ", 120) .. 'b",', math.floor((T.MAX_BODY - 32) / 133)) .. '"z":0}}' },
+                       { "16 MiB of repeated model keys", '{' .. string.rep('"model":"a",', math.floor((T.MAX_BODY - 32) / 12)) .. '"z":0}' } }) do
     local t = timed(c[2])
     ok(t < 0.6, string.format("%s: %.2f s", c[1], t))
   end
