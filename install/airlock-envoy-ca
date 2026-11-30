@@ -229,8 +229,8 @@ state_msg() {
 # Messages go to the stderr saved when the run began (fd 4): a signal can land while a command's
 # stderr is redirected to a file the exit trap deletes.
 # SIGNALS: every signal that can be caught and whose default action ends the process (bash's own
-# list, real-time ones included; not KILL, which nothing can catch, nor those that stop, continue
-# or are ignored by default). A run answers each with stop, and once it is ending ignores them
+# list, real-time ones included; not KILL, which nothing can catch, nor glibc's reserved 32 and
+# 33, which bash can't trap, nor those that stop, continue or are ignored by default). A run answers each with stop, and once it is ending ignores them
 # all: a second Ctrl+C must not cut the clean-up short. (An array: a trap can run inside
 # "IFS= read", where a string would not split.)
 SIGNALS=()
