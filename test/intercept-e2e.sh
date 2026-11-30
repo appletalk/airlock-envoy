@@ -204,6 +204,21 @@ done
 for _ in $(seq 50); do [ "$(grep -c '"route":"deny-internal-name"' web.jsonl 2>/dev/null)" -ge 4 ] && break; sleep 0.1; done
 [ "$(grep -c '"route":"deny-internal-name"' web.jsonl 2>/dev/null)" = 4 ] && ! grep -q '"route":"web"' web.jsonl \
   && ok "w: Anthropic's names as the server name in a web tunnel refused by the web Envoy (4 of 4, none dialled)" || fail "w web bypass: $(cat web.jsonl 2>/dev/null)"
+# 8e2. Answers a box stops reading: 16 tunnels each asking for 256 MiB and reading none of it.
+# Measured before the large-request tests (memory they free is reused and would hide growth).
+# The answer sits in a chain of 1 MiB buffers (upstream, the intercepting stream and connection,
+# the outer tunnel, the box's connection): about 4 MiB a connection, not the request limit;
+# Envoy grows by tens of megabytes, not hundreds. And a request over 16 MiB is refused.
+base=$(awk '/VmRSS/ { print $2 }' "/proc/$envoy_pid/status")
+( while kill -0 "$envoy_pid" 2>/dev/null; do awk '/VmRSS/ { print $2 }' "/proc/$envoy_pid/status"; sleep 0.2; done > noread-rss.txt ) & sampler=$!
+python3 -I "$repo/test/intercept/client.py" noread "$PXA" "$CA" 16 6 > /dev/null 2>&1
+kill "$sampler" 2>/dev/null; wait "$sampler" 2>/dev/null
+grow=$(( $(sort -n noread-rss.txt | tail -1) - base ))
+[ "$grow" -lt 102400 ] && ok "16 answers of 256 MiB unread: Envoy grew $((grow / 1024)) MiB (about 4 MiB a connection held back)" || fail "unread answers: Envoy grew $grow kB"
+python3 -I -c 'import json; print(json.dumps({"model":"m","messages":[{"role":"user","content":"x" * (17 << 20)}]}))' > over.json
+code=$(cx "$PXA" -o /dev/null -w '%{http_code}' -H 'content-type: application/json' --data-binary @over.json https://api.anthropic.com/v1/messages)
+[ "$code" = 413 ] && ok "a 17 MiB request: 413, over the request limit" || fail "17 MiB request: $code"
+
 # 8e. Many large unfinished requests: the intercepting listener's connection cap (16, as
 # rendered) holds what one listener can buffer; the held ones go when the request timeout
 # (lowered here to 20 s) ends them; other listeners work throughout.
@@ -221,19 +236,6 @@ held=$(( $(jq -r .tunnels <<< "$out" 2>/dev/null || echo 0) - $(jq -r .cut <<< "
 [ "$code" = 200 ] && [ "$code_e" = 200 ] && ok "meanwhile listeners p (plain tunnel) and e (intercepting) answer normally" || fail "other listeners during the hog: p $code, e $code_e"
 for _ in $(seq 60); do code=$(post "$PXA" /v1/messages '{"model":"claude-test","messages":[]}'); [ "$code" = 200 ] && break; sleep 0.5; done
 [ "$code" = 200 ] && ok "once the held requests time out, a model call passes again" || fail "after the hog: $code"
-
-# 8e2. Answers a box stops reading: 16 tunnels each asking for 256 MiB and reading none of it.
-# Each connection buffers about 1 MiB toward the box, not the request limit; Envoy grows by
-# tens of megabytes, not hundreds. And a request over 16 MiB is refused before it's checked.
-base=$(awk '/VmRSS/ { print $2 }' "/proc/$envoy_pid/status")
-( while kill -0 "$envoy_pid" 2>/dev/null; do awk '/VmRSS/ { print $2 }' "/proc/$envoy_pid/status"; sleep 0.2; done > noread-rss.txt ) & sampler=$!
-python3 -I "$repo/test/intercept/client.py" noread "$PXA" "$CA" 16 6 > /dev/null 2>&1
-kill "$sampler" 2>/dev/null; wait "$sampler" 2>/dev/null
-grow=$(( $(sort -n noread-rss.txt | tail -1) - base ))
-[ "$grow" -lt 102400 ] && ok "16 answers of 256 MiB unread: Envoy grew $((grow / 1024)) MiB (about 1 MiB a connection held back)" || fail "unread answers: Envoy grew $grow kB"
-python3 -I -c 'import json; print(json.dumps({"model":"m","messages":[{"role":"user","content":"x" * (17 << 20)}]}))' > over.json
-code=$(cx "$PXA" -o /dev/null -w '%{http_code}' -H 'content-type: application/json' --data-binary @over.json https://api.anthropic.com/v1/messages)
-[ "$code" = 413 ] && ok "a 17 MiB request: 413, over the request limit" || fail "17 MiB request: $code"
 
 # 8f. Upstream variants, each with its own short Envoy run of the same config: a certificate for
 # another name (signed by the trusted CA), a server with X25519 only (no post-quantum hybrid),

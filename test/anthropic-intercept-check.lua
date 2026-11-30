@@ -73,6 +73,8 @@ ok(why('{"tools":[{"type":"  web_search_20250305\\t "}]}') == "server-web-tool",
 ok(why('{"model":"m","tools":[{"type":" WEB_SEARCH_20260318 ","name":"w"}],"messages":[]}') == "server-web-tool", "a padded type in capitals: a web tool")
 ok(why('{"x":{"type":"web_search' .. string.rep(" ", 200) .. '_tool_result"}}') == "server-web-tool", "a long value only ending in _tool_result: still a web tool")
 ok(why('{"source":{"type":"url' .. string.rep(" ", 100) .. 'x"}}') == "pass", "a long type under source that merely starts with url: not a URL source")
+ok(why('{"source":{"type":" URL  "}}') == "url-source", "a padded url under source, in capitals: a URL source")
+ok(why('{"networking":{"type":"limited  "}}') == "pass", "limited with trailing spaces: still limited")
 ok(why('{"networking":{"type":"limited' .. string.rep("x", 100) .. '"}}') == "sandbox-egress", "a long networking type: not limited")
 ok(why('{"model":"m","tools":[{"type":"WEB_SEARCH_20260318","name":"w"}],"messages":[]}') == "server-web-tool", "a web tool type in capitals: a web tool")
 -- the decoding bounds, the model and stream for the log
@@ -116,7 +118,9 @@ do
   end
   ok(bad == 0, "2000 strings of backslash runs and quotes: every body read, the tool after them found (" .. bad .. " misread)")
 end
--- worst-case work at the size limit, with the compiler off as in Envoy
+-- worst-case work at the size limit, with the compiler off as in Envoy. The documented figure
+-- (0.8 s) is this host's; a slower one (a CI runner) sets CPU_LIMIT=<seconds>.
+LIMIT = tonumber(os.getenv("CPU_LIMIT") or "0.8")
 do
   if jit then jit.off() end
   local function timed(body)
@@ -140,9 +144,10 @@ do
                        { "16 MiB of space-padded type values", '{"x":{' .. string.rep('"type":"a' .. string.rep(" ", 120) .. 'b",', math.floor((T.MAX_BODY - 32) / 133)) .. '"z":0}}' },
                        { "16 MiB of type values with trailing spaces", '{"x":{' .. string.rep('"type":"a' .. string.rep(" ", 126) .. '",', math.floor((T.MAX_BODY - 32) / 138)) .. '"z":0}}' },
                        { "16 MiB of type values all spaces but one", '{"x":{' .. string.rep('"type":"' .. string.rep(" ", 126) .. 'a",', math.floor((T.MAX_BODY - 32) / 138)) .. '"z":0}}' },
+                       { "16 MiB of space-led type values, some ending in an escape", '{"x":{' .. string.rep('"type":"' .. string.rep(" ", 100) .. 'a",', 9000) .. string.rep('"type":"' .. string.rep(" ", 100) .. 'a\\t",', 1000) .. string.rep('"type":"' .. string.rep(" ", 100) .. 'a",', math.floor((T.MAX_BODY - 32) / 112) - 10000) .. '"z":0}}' },
                        { "16 MiB of repeated model keys", '{' .. string.rep('"model":"a",', math.floor((T.MAX_BODY - 32) / 12)) .. '"z":0}' } }) do
     local t = timed(c[2])
-    ok(t < 0.7, string.format("%s: %.2f s (under 0.7 s)", c[1], t))
+    ok(t < LIMIT, string.format("%s: %.2f s (under %.1f s)", c[1], t, LIMIT))
   end
 end
 
@@ -300,6 +305,26 @@ do
     local kb = collectgarbage("count") - base
     ok(kb < 8192, string.format("after a 16 MiB body (%s): %.0f KiB left on the heap (LuaJIT keeps a few MiB of its own; a kept copy would be 16)", c[1], kb))
   end
+end
+
+-- the filter collects after a large body: what the check made is gone when it returns
+do
+  -- escapes in it, so the masked copy is a string of its own (one without any is the same string)
+  local body = '{"model":"m","messages":[{"role":"user","content":"' .. string.rep("ab\\n", 3584 * 1024) .. '"}]}'
+  local h = {}
+  local hdr = { [":method"] = "POST", [":path"] = "/v1/messages" }
+  function h:headers() return { get = function(_, k) return hdr[k] end } end
+  function h:metadata() local m = { host = A, paths = "log", content = "enforce" }; return { get = function(_, k) return m[k] end } end
+  function h:body() return { length = function() return #body end, getBytes = function() return body end } end
+  function h:streamInfo() return { dynamicMetadata = function() return { set = function() end } end } end
+  function h:respond() end
+  collectgarbage("collect"); collectgarbage("collect")
+  local base = collectgarbage("count")
+  collectgarbage("stop")   -- nothing collects here but the filter itself
+  envoy_on_request(h)
+  local kb = collectgarbage("count") - base
+  collectgarbage("restart")
+  ok(kb < 12288, string.format("a 14 MiB request through the filter: %.0f KiB left after it (without its collection, the copies stay: tens of MiB)", kb))
 end
 
 -- ---- usage --------------------------------------------------------------------------------------

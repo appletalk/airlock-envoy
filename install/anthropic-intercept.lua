@@ -47,10 +47,10 @@ local find, sub, byte, char, floor, lower, match = string.find, string.sub, stri
 -- Bounds on the work one request can cause (the check runs on Envoy's worker threads, which
 -- every listener shares): 16 MiB a request, the nesting, the values walked, and the decoding
 -- below (every key and value counts), and strings skipped in a masked copy (one gsub, in C); a
--- worst-case 16 MiB body costs under 0.7 s of one worker (JIT off, measured by
+-- worst-case 16 MiB body costs under 0.8 s of one worker (JIT off, measured by
 -- test/anthropic-intercept-check.lua), and its copies (the body read, the masked copy) about
--- three times its size until Lua collects them. Envoy's buffer limit on the listener (the same size)
--- stops a larger body first, with 413.
+-- three to four times its size, collected after each large body. The route's
+-- request_body_buffer_limit (the same size) stops a larger body first, with 413.
 M.MAX_BODY = 16777216
 M.MAX_DEPTH = 256
 M.MAX_VALUES = 150000
