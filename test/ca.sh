@@ -14,7 +14,11 @@ command -v openssl >/dev/null || { echo "skipped: no openssl"; exit 3; }
 work="$(mktemp -d)"
 envoy_pid=""
 # shellcheck disable=SC2329  # run by the trap
-cleanup() { [ -z "$envoy_pid" ] || { kill "$envoy_pid" 2>/dev/null; wait "$envoy_pid" 2>/dev/null; }; rm -rf "$work"; }
+cleanup() {
+  [ -z "$envoy_pid" ] || { kill "$envoy_pid" 2>/dev/null; wait "$envoy_pid" 2>/dev/null; }
+  rm -rf "$work"
+  local d; for d in $(shm_dirs); do grep -qxF "$d" <<< "${before:-}" || { echo "FAIL left behind: $d (removed)"; rm -rf "$d"; }; done
+}
 trap cleanup EXIT
 fails=0
 ok()   { echo "ok   $1"; }
@@ -40,9 +44,9 @@ sed -e "s#^DIR=/etc/airlock-envoy/intercept\$#DIR=$D#" \
   && grep -q 'exec 3< "$TTY"' "$work/ca" && ! grep -q '>&3$' "$work/ca" && ! grep -q 'getent group' "$work/ca" \
   || { echo "FAIL the test copy's substitutions didn't take"; exit 1; }
 ca() { bash "$work/ca" "$@"; }
-states() { grep -cE 'at step [0-9]|during the install|after the install' <<< "$1"; }
+states() { grep -cE 'at step [0-9]|before step 1|during the install|after the install' <<< "$1"; }
 answer() { printf '%b' "$1" > "$work/answers"; }
-shm_dirs() { find /dev/shm -maxdepth 1 -user "$(id -u)" -name 'tmp.*' 2>/dev/null | sort; }
+shm_dirs() { find /dev/shm -maxdepth 1 -user "$(id -u)" -name 'airlock-envoy-ca.*' 2>/dev/null | sort; }
 leaf() { sed -n 's/^    certificate_chain: { inline_string: "\(.*\)" }$/\1/p' "$D/$1.yaml" | sed 's/\\n/\n/g'; }
 
 # The tool's hosts are apply's built-in anthropic group.
@@ -248,16 +252,34 @@ grep -q 'SLOW_RUN' "$work/ca-slow" && [ "$rc" != 0 ] && [[ "$out" == *"interrupt
 # A failure before the install; a second signal during the clean-up; a closed pipe; a signal
 # with no trap of its own. Each: one state line, nonzero, no key left.
 sed -e 's#^run() { "$@"; }#run() { [ -z "${FAIL_RUN:-}" ] || return 1; "$@"; }#' \
-    -e 's#^  rm -rf "$tmp"; rm -f "$DIR"/.new.\*$#  [ -z "${SLOW_END:-}" ] || sleep 2; &#' "$work/ca" > "$work/ca-ends"
-[ "$(grep -c 'FAIL_RUN\|SLOW_END' "$work/ca-ends")" = 2 ] && ok "the exit-path test copy took its hooks" || fail "the exit-path hooks didn't take"
+    -e 's#^  \[ -z "$tmp" \] || rm -rf "$tmp"$#  [ -z "${SLOW_END:-}" ] || sleep 2\n&#' \
+    -e 's#^    make_tmp$#&; [ -z "${SLOW_TMP:-}" ] || sleep 2#' \
+    -e 's#^  { echo; state_msg "$1";#  [ -z "${SLOW_STOP:-}" ] || sleep 2\n&#' "$work/ca" > "$work/ca-ends"
+[ "$(grep -c 'FAIL_RUN\|SLOW_END\|SLOW_TMP\|SLOW_STOP' "$work/ca-ends")" = 4 ] && ok "the exit-path test copy took its hooks" || fail "the exit-path hooks didn't take"
 answer 'mint\n'; out="$(FAIL_RUN=1 bash "$work/ca-ends" rotate 2>&1)"; rc=$?
 [ "$rc" != 0 ] && [[ "$out" == *"making the CA failed"* ]] && [[ "$out" == *"failed at step 1: nothing was installed; the installed set is unchanged"* ]] \
   && [ "$(states "$out")" = 1 ] && [ "$(shm_dirs)" = "$before" ] \
   && ok "an error before the install: its reason and one state line" || fail "error before install (rc $rc): $out"
+# dfl <cmd...>: run it with INT, QUIT and PIPE at their defaults (a background job of a
+# non-interactive shell starts with INT and QUIT ignored, and an ignored-at-start signal can't be
+# trapped), as a terminal would start it.
+dfl() {   # exec: started with & it must be the run itself, so $! is the run's pid
+  exec python3 -I -c 'import os, signal, sys
+for s in (signal.SIGINT, signal.SIGQUIT, signal.SIGPIPE): signal.signal(s, signal.SIG_DFL)
+os.execvp(sys.argv[1], sys.argv[1:])' "$@"
+}
+# reap <pid>: its exit status, or 99 and a KILL after 30 s (a run that ignores a signal mustn't
+# hang the suite)
+reap() {
+  local _
+  for _ in $(seq 300); do kill -0 "$1" 2>/dev/null || break; sleep 0.1; done
+  kill -0 "$1" 2>/dev/null && { kill -KILL "$1"; wait "$1" 2>/dev/null; return 99; }
+  wait "$1"
+}
 at_prompt() {  # at_prompt <out file> <env...>: start a run waiting at its first prompt; sets pid
   rm -f "$work/answers"; mkfifo "$work/answers"; exec 7<> "$work/answers"
   : > "$1"; local f=$1; shift
-  env "$@" bash "$work/ca-ends" rotate > "$f" 2>&1 & pid=$!
+  dfl env "$@" bash "$work/ca-ends" rotate > "$f" 2>&1 & pid=$!
   for _ in $(seq 100); do grep -q 'Type "mint"' "$f" && break; sleep 0.05; done
 }
 at_prompt "$work/twice.out" SLOW_END=1
@@ -270,6 +292,27 @@ for _ in $(seq 100); do grep -q 'making the CA failed' "$work/slowend.out" && br
 sleep 0.5; kill -TERM "$pid" 2>/dev/null; wait "$pid"; rc=$?; out="$(cat "$work/slowend.out")"
 [ "$rc" != 0 ] && [ "$(states "$out")" = 1 ] && [ "$(shm_dirs)" = "$before" ] \
   && ok "a SIGTERM during the clean-up after an error: one state line, the temporary directory still removed" || fail "signal in clean-up (rc $rc): $out / $(shm_dirs)"
+# signal_run <name> <first signal> <second signal or -> <env...>: a run waiting at its first
+# prompt (or, with SLOW_TMP, just after making its directory), the signals 0.5 s apart
+signal_run() {
+  local name=$1 s1=$2 s2=$3 rc out; shift 3
+  answer 'mint\n'
+  if [ "${1:-}" = SLOW_TMP=1 ]; then
+    : > "$work/sig.out"; dfl env "$@" bash "$work/ca-ends" rotate > "$work/sig.out" 2>&1 & pid=$!
+    for _ in $(seq 100); do [ "$(shm_dirs)" != "$before" ] && break; sleep 0.02; done
+  else
+    at_prompt "$work/sig.out" "$@"
+  fi
+  kill "-$s1" "$pid"; [ "$s2" = - ] || { sleep 0.5; kill "-$s2" "$pid" 2>/dev/null; }
+  reap "$pid"; rc=$?; exec 7>&- 2>/dev/null; rm -f "$work/answers"; out="$(cat "$work/sig.out")"
+  [ "$rc" != 0 ] && [ "$(states "$out")" = 1 ] && [ "$(shm_dirs)" = "$before" ] \
+    && { [ "${1:-}" != SLOW_TMP=1 ] || [[ "$out" == *"before step 1: nothing was installed"* ]]; } \
+    && ok "$name: one state line, nonzero, no key directory left" || fail "$name (rc $rc): $out / $(shm_dirs)"
+}
+signal_run "SIGTERM just after the key directory is made" TERM - SLOW_TMP=1
+signal_run "SIGQUIT at a prompt" QUIT -
+signal_run "SIGINT, then SIGTERM while stop runs" INT TERM SLOW_STOP=1
+signal_run "SIGTERM at a prompt, then USR1 during the clean-up" TERM USR1 SLOW_END=1
 at_prompt "$work/usr1.out"
 kill -USR1 "$pid"; wait "$pid"; rc=$?
 exec 7>&-; rm -f "$work/answers"; out="$(cat "$work/usr1.out")"
@@ -365,7 +408,7 @@ for d in "$work" "$repo"; do
 done
 if [ -n "$notshm" ]; then
   guard "a /dev/shm that is not a tmpfs (a plain directory)" \
-    "s#%T /dev/shm 2>#%T $notshm 2>#; s#mktemp -d -p /dev/shm\$#mktemp -d -p $notshm#" "is not a tmpfs"
+    "s#%T /dev/shm 2>#%T $notshm 2>#; s#'/dev/shm/airlock-envoy-ca.#'$notshm/airlock-envoy-ca.#" "is not a tmpfs"
   rm -rf "$notshm"
 else
   echo "skip the tmpfs guard: no directory here that isn't a tmpfs"
