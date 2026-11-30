@@ -1,7 +1,8 @@
 #!/bin/bash
-# Interception end to end: a site file with three listeners on the built-in anthropic hosts (a:
-# intercept on, the defaults paths log and content enforce; e: paths enforce, content log; p: no
-# intercept line, the plain tunnel), its rendered config run by a real Envoy, a certificate set
+# Interception end to end: a site file with four listeners on the built-in anthropic hosts (a:
+# intercept on, the defaults paths log and content enforce; e: paths enforce, content log; w:
+# intercept on and web, with the web Envoy running too; p: no intercept line, the plain tunnel),
+# its rendered config run by a real Envoy (its heap limit lowered, to see it hold), a certificate set
 # from airlock-envoy-ca, a stand-in for both hosts (test/intercept/upstream.py, TLS 1.3, that
 # counts what reaches it), and clients the way a box sends: CONNECT through the listener's
 # socket. No network. Runs as any user, no podman or root. Needs envoy, python3, openssl,
@@ -20,7 +21,7 @@ trap cleanup EXIT
 fails=0
 ok()   { echo "ok   $1"; }
 fail() { echo "FAIL $1"; fails=$((fails+1)); }
-PXA=18301 PXE=18302 PXP=18303
+PXA=18301 PXE=18302 PXP=18303 PXW=18304
 TOKEN="Bearer sk-ant-oat01-FAKETOKEN-0123456789abcdefghijklmnopqrstuvwxyz"
 cd "$work" || exit
 
@@ -49,19 +50,27 @@ cat > site <<'EOF'
 a @anthropic
 e @anthropic
 p @anthropic
+w @anthropic web
+client w t
 client a t
 client e t
 client p t
 intercept a anthropic on
 intercept e anthropic on paths enforce content log
+intercept w anthropic on
 EOF
 "$repo/install/airlock-envoy-apply" --render site > rendered.yaml || { echo "FAIL render"; exit 1; }
 sed -e "s#/run/airlock-envoy-internal/#$work/#" -e "s#/etc/airlock-envoy/intercept#$work/intercept#g" \
     -e "s#address: \"api.anthropic.com\", port_value: 443#address: \"127.0.0.1\", port_value: $UP#" \
     -e "s#address: \"platform.claude.com\", port_value: 443#address: \"127.0.0.1\", port_value: $UP#" \
     -e "s#/etc/ssl/certs/ca-certificates.crt#$work/up-ca.pem#" \
-    -e "s#path: /var/log/airlock-envoy/access.jsonl#path: $work/access.jsonl#" rendered.yaml > envoy.yaml
-[ "$(grep -c "port_value: $UP" envoy.yaml)" -ge 4 ] && ! grep -q '/etc/airlock-envoy/intercept' envoy.yaml \
+    -e "s#path: /var/log/airlock-envoy/access.jsonl#path: $work/access.jsonl#" \
+    -e "s#/run/airlock-envoy-web/#$work/web/#" -e "s#max_heap_size_bytes: 1073741824#max_heap_size_bytes: 268435456#" \
+    -e "s#request_timeout: 60s#request_timeout: 8s#" rendered.yaml > envoy.yaml
+mkdir web
+"$repo/install/airlock-envoy-apply" --render-web site | sed -e "s#/run/airlock-envoy-web/#$work/web/#" \
+    -e "s#path: /var/log/airlock-envoy-web/web.jsonl#path: $work/web.jsonl#" > envoy-web.yaml || { echo "FAIL render-web"; exit 1; }
+[ "$(grep -c "port_value: $UP" envoy.yaml)" -ge 4 ] && ! grep -q '/etc/airlock-envoy/intercept' envoy.yaml && grep -q 'max_heap_size_bytes: 268435456' envoy.yaml \
   && ok "render: the intercepting listeners' upstreams and certificates moved here" || fail "the test config"
 
 # Envoy as the units run it: under MemoryDenyWriteExecute (test/mdwe-exec.py) with one worker.
@@ -71,10 +80,11 @@ if [ "$rc" = 3 ] && [ "${REQUIRE_MDWE:-}" != 1 ]; then
   echo "skip MemoryDenyWriteExecute: the kernel lacks PR_SET_MDWE (Linux 6.3+); Envoy runs without it"; mdwe=() under="WITHOUT MemoryDenyWriteExecute"
 elif [ "$rc" != 0 ]; then fail "test/mdwe-exec.py true: exit $rc"; mdwe=(); fi
 "${mdwe[@]}" envoy -c envoy.yaml --concurrency 1 --disable-hot-restart -l warning > envoy.log 2>&1 & envoy_pid=$!; pids+=("$envoy_pid")
-for _ in $(seq 100); do [ -S a.sock ] && [ -S e.sock ] && [ -S p.sock ] && break; sleep 0.1; done
+"${mdwe[@]}" envoy -c envoy-web.yaml --concurrency 1 --disable-hot-restart --base-id 7 -l warning > envoy-web.log 2>&1 & pids+=($!)
+for _ in $(seq 100); do [ -S a.sock ] && [ -S e.sock ] && [ -S p.sock ] && [ -S w.sock ] && [ -S web/w.sock ] && break; sleep 0.1; done
 [ -S a.sock ] || { echo "FAIL Envoy did not start:"; tail -20 envoy.log; exit 1; }
 # A box reaches its socket through a local TCP port, as the box's own relay does.
-for x in a:$PXA e:$PXE p:$PXP; do
+for x in a:$PXA e:$PXE p:$PXP w:$PXW; do
   socat "TCP-LISTEN:${x#*:},bind=127.0.0.1,reuseaddr,fork" "UNIX-CONNECT:$work/${x%%:*}.sock" 2>/dev/null & pids+=($!)
 done
 for _ in $(seq 50); do curl -s -o /dev/null "http://127.0.0.1:$PXP/" && break; sleep 0.1; done
@@ -163,6 +173,44 @@ code=$(curl -s --http1.1 --max-time 20 -x "http://127.0.0.1:$PXP" --cacert "$CA"
 code2=$(curl -s --http1.1 --max-time 20 -x "http://127.0.0.1:$PXP" --cacert "$work/up-ca.pem" -o /dev/null -w '%{http_code}' https://api.anthropic.com/v1/models)
 [ "$rc" = 60 ] && [ "$code2" = 200 ] && ok "listener p (no intercept line): the plain tunnel, the host's own certificate" || fail "p: rc $rc / $code2"
 
+# 8b. Paths as the host would read them: variants of the domain check and of the OAuth pin.
+for path in '//api/web/domain_info?domain=x' '/api//web/domain_info?domain=x' '/API/web/domain_info?domain=x' \
+            '/api/web/./domain_info?domain=x' '/v1/../api/web/domain_info?domain=x' '/api/web/domain%5Finfo?domain=x' \
+            '/api/web%2Fdomain_info?domain=x'; do
+  code=$(cx "$PXA" --path-as-is -o /dev/null -w '%{http_code}' "https://api.anthropic.com$path")
+  [ "$code" = 400 ] && ok "the domain check as $path: refused" || fail "domain check variant $path: $code"
+done
+before=$(grep -c '"route":"oauth"' access.jsonl 2>/dev/null || true)
+for path in '/v1/oauth/../organizations' '/v1/oauth/%2e%2e/organizations' '/v1/oauth/..%2Forganizations'; do
+  code=$(cx "$PXA" --path-as-is -o /dev/null -w '%{http_code}' "https://platform.claude.com$path")
+  [ "$code" = 400 ] && ok "platform $path: refused" || fail "platform variant $path: $code"
+done
+cx "$PXA" --path-as-is -o /dev/null 'https://platform.claude.com/v1/oauth//../hello'
+# 8c. platform's bodies are never read: a "model" in one is not logged.
+cx "$PXA" -o /dev/null -H 'content-type: application/json' --data '{"model":"SECRET-IN-OAUTH-BODY","refresh_token":"FAKETOKEN-R2"}' https://platform.claude.com/v1/oauth/token
+# 8d. Listener w (web too): the intercepted hosts in any case go through the check; their name
+# inside another host's tunnel is refused by the web Envoy.
+out="$(python3 -I "$repo/test/intercept/client.py" connect "$PXW" "$CA" API.ANTHROPIC.COM:443 api.anthropic.com)"
+[ "$(jq -r .tls <<< "$out")" = ok ] && ok "w: CONNECT API.ANTHROPIC.COM:443 is intercepted (our certificate)" || fail "w uppercase: $out"
+out="$(python3 -I "$repo/test/intercept/client.py" connect "$PXW" "$CA" example.org:443 api.anthropic.com)"
+[[ "$(jq -r .tls <<< "$out")" == failed* || "$(jq -r .connect <<< "$out")" != *" 200 "* ]] && ok "w: api.anthropic.com as the server name in a web tunnel: refused ($(jq -r .tls <<< "$out"))" || fail "w web bypass: $out"
+out="$(python3 -I "$repo/test/intercept/client.py" connect "$PXW" "$CA" example.org:443 platform.claude.com)"
+[[ "$(jq -r .tls <<< "$out")" == failed* || "$(jq -r .connect <<< "$out")" != *" 200 "* ]] && ok "w: platform.claude.com likewise" || fail "w web bypass platform: $out"
+# 8e. Many large unfinished requests (HTTP/1.1): Envoy's heap limit (lowered here to 256 MiB)
+# stops taking new ones once what it holds reaches the limit; the held ones go when the request
+# timeout (lowered here to 8 s) ends them. Envoy stays up. (Its RSS runs above the heap figure:
+# allocator caches and the refused requests' passing buffers.)
+peak=0
+( while kill -0 "$envoy_pid" 2>/dev/null; do awk '/VmRSS/ { print $2 }' "/proc/$envoy_pid/status"; sleep 0.2; done > rss.txt ) & sampler=$!
+out="$(python3 -I "$repo/test/intercept/client.py" hog "$PXA" "$CA" 32 30 2>&1)"
+kill "$sampler" 2>/dev/null; wait "$sampler" 2>/dev/null
+peak=$(sort -n rss.txt | tail -1)
+held=$(( $(jq -r .tunnels <<< "$out" 2>/dev/null || echo 0) - $(jq -r .cut <<< "$out" 2>/dev/null || echo 0) ))
+[ "$held" -ge 1 ] && [ "$held" -le 10 ] && kill -0 "$envoy_pid" 2>/dev/null \
+  && ok "32 tunnels x 30 MiB (960 MiB): Envoy held $held (about its 256 MiB heap limit), refused the rest; peak RSS $((peak / 1024)) MiB" || fail "memory: $out, held $held, peak ${peak} kB"
+for _ in $(seq 40); do code=$(post "$PXA" /v1/messages '{"model":"claude-test","messages":[]}'); [ "$code" = 200 ] && break; sleep 0.5; done
+[ "$code" = 200 ] && ok "once the held requests time out, a model call passes again" || fail "after the hog: $code"
+
 # 9. The log (Envoy's file log is buffered: wait for the last request's line).
 L=access.jsonl
 for _ in $(seq 100); do
@@ -182,14 +230,16 @@ jq -e -s 'map(select(.kind == "intercept" and .listener == "e" and .would_refuse
   && ok "log: on e (content log) the web tool passed, would_refuse says so" || fail "log: would_refuse on e"
 jq -e -s 'map(select(.kind == "intercept" and .exempt == "remote-control-events:mcp")) | length == 1' "$L" >/dev/null \
   && ok "log: the Remote Control upload marked exempt" || fail "log: exempt"
-jq -e -s 'map(select(.kind == "intercept" and .query_keys == "domain" and .path == "/api/web/domain_info")) | length == 1' "$L" >/dev/null \
+jq -e -s 'map(select(.kind == "intercept" and .query_keys == "domain" and .path == "/api/web/domain_info")) | length >= 1' "$L" >/dev/null \
   && ok "log: the path without its query, the query's keys only" || fail "log: query"
 conn=$(jq -r -s 'map(select(.kind == "intercept" and .path == "/v1/messages" and .model == "claude-test"))[0].connection' "$L")
 [ -n "$conn" ] && [ "$conn" != null ] && jq -e -s --arg c "$conn" 'map(select(.kind == null and (.connection | tostring) == $c and .method == "CONNECT" and .route == "intercept-api.anthropic.com" and .log_type == "DownstreamTunnelSuccessfullyEstablished")) | length == 1' "$L" >/dev/null \
   && ok "log: an intercepted request joins its CONNECT line by connection id" || fail "log: connection join ($conn)"
+jq -e -s 'map(select(.kind == "intercept" and .route == "oauth" and .path == "/v1/oauth/hello")) | length == 1' "$L" >/dev/null \
+  && ok "log: /v1/oauth//../hello went upstream as /v1/oauth/hello (normalized)" || fail "log: normalized platform path: $(il '| select(.host == "platform.claude.com") | .path')"
 # 10. No credential anywhere Envoy wrote.
 ! grep -rqa 'FAKETOKEN' access.jsonl envoy.log && ok "no login or refresh token in the log or Envoy's output" || fail "a token was written"
-! grep -qa '"refresh_token' access.jsonl && ! grep -qa 'xxxxxxxxxx' access.jsonl && ok "no request body in the log" || fail "a body in the log"
+! grep -qa '"refresh_token\|SECRET-IN-OAUTH-BODY' access.jsonl && ! grep -qa 'xxxxxxxxxx' access.jsonl && ok "no request body in the log (platform's included)" || fail "a body in the log"
 kill -0 "$envoy_pid" 2>/dev/null && ! grep -qi 'panic\|lua error' envoy.log && ok "Envoy still running, no Lua error" || { fail "Envoy died or Lua failed"; tail -5 envoy.log; }
 
 echo "$fails failed"

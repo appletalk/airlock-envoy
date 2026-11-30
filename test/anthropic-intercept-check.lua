@@ -30,6 +30,14 @@ for _, c in ipairs(refused) do
   local w = why(c[2])
   ok(w == c[1], "refused as " .. c[1] .. ": " .. c[2]:sub(1, 70) .. (w ~= c[1] and (" (got " .. w .. ")") or ""))
 end
+-- spelling games on the reach-out keys and types
+ok(why('{"model":"m","MCP_Servers":[{"name":"x"}]}') == "mcp", "MCP_Servers (any case) refused as mcp")
+ok(why('{"model":"m","tools":[{"type":"web_fetch_x_result","name":"w"}]}') == "server-web-tool", "a web tool type merely ending in _result is still a web tool")
+ok(why('{"model":"m","messages":[{"role":"assistant","content":[{"type":"web_fetch_tool_result","tool_use_id":"t","content":{}}]}]}') == "pass", "a *_tool_result passes")
+-- the decoder: 1, 2 and 3 byte characters
+ok(T.read_string('"a\\u00e9b"', 1) == "a\195\169b", "\\u00e9 decodes to two bytes")
+ok(T.read_string('"\\u20ac"', 1) == "\226\130\172", "\\u20ac decodes to three bytes")
+ok(T.read_string('"\\u0074ype"', 1) == "type", "\\u0074 decodes to one byte")
 for _, b in ipairs({
   '{"model":"m","messages":[{"role":"assistant","content":[{"type":"web_search_tool_result","tool_use_id":"x","content":[]}]}],"tools":[{"name":"Read","input_schema":{"type":"object","properties":{"type":{"type":"string"}}}}]}',
   '{"model":"m","messages":[{"role":"assistant","content":[{"type":"tool_use","id":"t","name":"x","input":{"type":"url","networking":"on"}}]}]}',
@@ -136,6 +144,12 @@ r, dm = handle({ body = "not json" })
 ok(r and dm["airlock.intercept:refused"] == "unreadable-body", "an unreadable body refused")
 r, dm = handle({ method = "GET", path = "/api/hello", body = '{"a":1}' })
 ok(r and dm["airlock.intercept:refused"] == "body-on-read", "a body on GET refused")
+for _, m in ipairs({ "HEAD", "OPTIONS" }) do
+  r, dm = handle({ method = m, path = "/api/hello", body = '{"a":1}', paths = "log" })
+  ok(r and dm["airlock.intercept:refused"] == "body-on-read", "a body on " .. m .. " refused")
+end
+r, dm = handle({ method = "GET", path = "/API/Web/Domain_Info?domain=example.org", paths = "log" })
+ok(r and dm["airlock.intercept:refused"] == "domain-check", "the domain check in another case refused")
 r, dm = handle({ method = "GET", path = "/api/web/domain_info?domain=example.org", paths = "log" })
 ok(r and dm["airlock.intercept:refused"] == "domain-check" and dm["airlock.intercept:query_keys"] == "domain", "the web domain check refused, its query key logged")
 local rc = '{"events":[{"type":"system","subtype":"init","mcp_servers":[],"tools":["mcp__x__y"]}]}'
@@ -151,6 +165,27 @@ r, dm = handle({ path = "/v1/messages?beta=true&x%22=1", body = '{"model":"m"}' 
 ok(r == nil and dm["airlock.intercept:query_keys"] == "beta&other", "query keys plain names only")
 r, dm = handle({ host = P, path = "/v1/oauth/token", body = "grant_type=refresh_token&refresh_token=SECRET", content = "off", paths = "enforce" })
 ok(r == nil and dm["airlock.intercept:would_refuse"] == nil, "platform: the token refresh passes, its body unread (content off)")
+
+do
+  local save = T.MAX_BODY
+  T.MAX_BODY = 100
+  r, dm = handle({ body = '{"model":"' .. string.rep("m", 120) .. '"}' })
+  ok(r and dm["airlock.intercept:refused"] == "too-large", "a body over MAX_BODY refused")
+  T.MAX_BODY = save
+end
+-- the metadata can't be written: the request is refused all the same, and the answer goes out
+do
+  local resp
+  local h = {}
+  local hdr = { [":method"] = "POST", [":path"] = "/v1/messages" }
+  function h:headers() return { get = function(_, k) return hdr[k] end } end
+  function h:metadata() local m = { host = A, paths = "log", content = "enforce" }; return { get = function(_, k) return m[k] end } end
+  function h:body() local b = '{"model":"m"}'; return { length = function() return #b end, getBytes = function() return b end } end
+  function h:streamInfo() return { dynamicMetadata = function() return { set = function() error("no metadata") end } end } end
+  function h:respond(hd) resp = hd[":status"] end
+  envoy_on_request(h)
+  ok(resp == "400", "metadata that can't be written: refused (check-error), the answer still sent")
+end
 
 -- ---- usage --------------------------------------------------------------------------------------
 local found = T.scan_usage({ 'data: {"usage":{"input_tokens":12,"cache_read_inp', 'ut_tokens":7}}\n',

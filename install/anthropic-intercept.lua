@@ -15,7 +15,7 @@
 -- nesting (a batch's requests[].params.tools) hides nothing. A "type" is compared in lower case
 -- without surrounding space:
 -- - anywhere: a type naming a server-side web tool, dated or not (web_search, web_fetch,
---   web_search_<date>...; the results of earlier searches in the conversation, *_result, are not
+--   web_search_<date>...; the results of earlier searches in the conversation, *_tool_result, are not
 --   tools and pass), a type starting with mcp (the MCP connector: Anthropic's servers reach a
 --   URL) or agent_toolset (Managed Agents' bundle, web tools on by default), a type
 --   github_repository (a session resource Anthropic clones), and a key named mcp_servers;
@@ -43,9 +43,9 @@ local NS = "airlock.intercept"
 local find, sub, byte, char, floor, lower, match = string.find, string.sub, string.byte, string.char, math.floor, string.lower, string.match
 
 -- Bounds on the work one request can cause (the check runs on Envoy's worker threads, which
--- every listener shares). Envoy's buffer limit on the listener (the same size) stops a larger
--- body first, with 413.
-M.MAX_BODY = 67108864
+-- every listener shares). 32 MiB is the API's own request limit; Envoy's buffer limit on the
+-- listener (the same size) stops a larger body first, with 413.
+M.MAX_BODY = 33554432
 M.MAX_DEPTH = 256
 M.MAX_VALUES = 2000000
 
@@ -141,11 +141,13 @@ local function read_string(s, i)  -- decoded string, index after it
   end
 end
 
+M.read_string = read_string   -- for the unit test
+
 -- The reach-out rule a type trips, or nil.
 function M.verdict_for_type(t, parent)
   t = lower(t)
   t = match(t, "^%s*(.-)%s*$")
-  if (find(t, "^web_search") or find(t, "^web_fetch")) and not find(t, "_result$") then return "server-web-tool" end
+  if (find(t, "^web_search") or find(t, "^web_fetch")) and not find(t, "_tool_result$") then return "server-web-tool" end
   if find(t, "^mcp") then return "mcp" end
   if find(t, "^agent_toolset") then return "agent-toolset" end
   if t == "github_repository" then return "remote-resource" end
@@ -313,13 +315,14 @@ local function check_request(h)
   end
   out.query_keys = table.concat(keys, "&")
   local bare = match(path, "^[^?]*")
+  local lbare = lower(bare)
 
   local r
   if not M.path_known(host, method, path) then
     r = rule("unknown-path"); if r then out.refuse = r return out end
   end
   if modes.content == "off" then return out end
-  if find(bare, "^/api/web/domain_info") then
+  if find(lbare, "^/api/web/domain_info") then
     r = rule("domain-check"); if r then out.refuse = r return out end
   end
   local read = method == "GET" or method == "HEAD" or method == "OPTIONS"
@@ -347,10 +350,13 @@ local function check_request(h)
 end
 M.check_request = check_request
 
+-- The answer goes out even if noting the reason fails: never let a refusal turn into a pass.
 local function refuse(h, why, what)
-  local dm = h:streamInfo():dynamicMetadata()
-  dm:set(NS, "refused", why)
-  if what then dm:set(NS, "refused_type", what) end
+  pcall(function()
+    local dm = h:streamInfo():dynamicMetadata()
+    dm:set(NS, "refused", why)
+    if what then dm:set(NS, "refused_type", what) end
+  end)
   h:respond({ [":status"] = "400", ["content-type"] = "application/json", ["x-airlock-envoy"] = "refused" },
     M.refusal_body(why))
 end

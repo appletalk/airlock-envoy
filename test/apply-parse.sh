@@ -1250,9 +1250,11 @@ two="$("$apply" --render "$work/site-two")"
 if grep -q 'anthropic-intercept: { host: "api.anthropic.com", paths: "enforce", content: "log", usage: "yes" }' <<< "$two" \
    && grep -q 'anthropic-intercept: { host: "platform.claude.com", paths: "enforce", content: "off", usage: "no" }' <<< "$two" \
    && grep -q 'anthropic-intercept: { host: "api.anthropic.com", paths: "off", content: "off", usage: "yes" }' <<< "$two" \
-   && [ "$(grep -c 'name: anthropic-intercept$' <<< "$two")" = 1 ] && [ "$(grep -c 'http_filters: \*icept_filters' <<< "$two")" = 3 ] \
+   && [ "$(grep -c 'name: anthropic-intercept$' <<< "$two")" = 2 ] && [ "$(grep -c 'http_filters: \*icept_filters' <<< "$two")" = 1 ] \
+   && [ "$(grep -c 'http_filters: \*icept_platform_filters' <<< "$two")" = 1 ] \
+   && [ "$(sed -n '/http_filters: &icept_platform_filters/,/envoy.filters.http.router$/p' <<< "$two" | grep -c 'name: envoy.filters.http.json_to_metadata\|name: decompress-')" = 0 ] \
    && grep -q 'user: "u"' <<< "$two" && grep -q 'listener: "b"' <<< "$two"; then
-  echo "ok   intercept: each listener's levers in its routes (platform's body never read), the check inlined once, each listener's own user in its lines"
+  echo "ok   intercept: each listener's levers in its routes, the check inlined once per chain (platform's: nothing reads its body), each listener's own user in its lines"
 else echo "FAIL intercept: per-listener levers"; fails=$((fails+1)); fi
 grep -q 'anthropic-intercept: { host: "api.anthropic.com", paths: "log", content: "enforce", usage: "yes" }' <<< "$on" \
   && echo "ok   intercept: defaults paths log, content enforce" || { echo "FAIL intercept defaults"; fails=$((fails+1)); }
