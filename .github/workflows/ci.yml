@@ -146,13 +146,14 @@ jobs:
       # passt: run-envoy.sh runs Envoy on pasta.
       - name: Install podman
         run: sudo apt-get update && sudo apt-get install -y podman passt uidmap
-      # The test client is claude-airlock's dev image plus socat.
+      # The test client is claude-airlock's dev image plus socat. Its optional groups are off by
+      # default; the checks run gh in the client, so the github group is on.
       - name: Build the test client
         working-directory: claude-airlock
         run: |
           podman build -t claude-airlock:base image
           podman build --target os -t claude-airlock:os image
-          podman build -t claude-airlock:dev image/dev
+          podman build --build-arg AIRLOCK_GROUPS=github -t claude-airlock:dev image/dev
           podman build -t localhost/airlock-envoy-spike-client:test "$GITHUB_WORKSPACE/airlock-envoy/test/client"
       - name: t2
         run: |

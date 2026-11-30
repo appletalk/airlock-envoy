@@ -134,7 +134,8 @@ container with `nsenter` (about 2 ms a command, against about 160 ms for `podman
 ## The spike harness
 
 Runs Envoy in a container (the official image, pinned by digest) against a test client. Needs the
-`claude-airlock:dev` image locally; the test client builds on it.
+`claude-airlock:dev` image locally, built with at least its `github` group (the checks run `gh` in
+the client; claude-airlock's optional groups are off by default); the test client builds on it.
 
 ```
 ./test/run-envoy.sh test/t2.conf         # one listener (the built-in has no socket of its own)
