@@ -100,11 +100,12 @@ sudo install/install-service.sh               # system account, units, airlock-e
   (sysusers; `airlock-envoy` is the one member of the `airlock-envoy-web` group); it refuses if a
   login account of any of those names exists, or if that group isn't the web account's own with
   that one member;
-- installs the units, `airlock-envoy-apply`, `airlock-envoy-cred` and `airlock-envoy-mint` in
+- installs the units, `airlock-envoy-apply`, `airlock-envoy-cred`, `airlock-envoy-mint` and
+  `airlock-envoy-ca` in
   `/usr/local/sbin`, the GraphQL, push and MCP tool checks, the log rotation config, and the
   mint's tmpfiles.d entry; creates `/etc/airlock-envoy-web`, and moves a web log from before the
   web account to `/var/log/airlock-envoy-web/`;
-- enables the log rotation timer;
+- enables the log rotation timer and the interception CA's daily expiry check;
 - runs `airlock-envoy-apply`, which renders `/etc/airlock-envoy/envoy.yaml` from
   `/etc/airlock-envoy/site.conf` and starts Envoy and one box socket per listener.
 
@@ -530,6 +531,25 @@ who may connect. Any user may run it, and sees the files of their own directory 
 also says whether the running config and socket drop-ins are the site file's; they are not after
 a failed apply ("Applied: NO").
 
+### The interception CA
+
+Decrypting the Anthropic tunnel (to see and check its requests) needs certificates the boxes
+trust for those hosts. `airlock-envoy-ca` makes them: a new CA that may vouch only for the
+built-in `anthropic` hosts (a name constraint; IP addresses excluded), one certificate per host,
+and the CA key destroyed before anything is installed. Nothing can sign with it afterwards; a new
+set is a new run.
+
+```
+airlock-envoy-ca mint --dry-run     # every step and its commands; changes nothing
+sudo airlock-envoy-ca mint          # steps through, on a terminal; 90 days (--days)
+sudo airlock-envoy-ca status        # fingerprint, expiry, each leaf, what Envoy serves
+sudo airlock-envoy-ca rotate        # a new set in place: boxes trusting the old CA fail until restarted
+```
+
+`airlock-envoy-ca-check.timer` checks it daily: a journal warning and a failed unit from 14 days
+before expiry (critical from 3), so a notifier hooked to the unit (`OnFailure=`) hears of it.
+Envoy uses the set only for a listener that intercepts; until then it is inert.
+
 ### The kill switch
 
 ```
@@ -629,7 +649,8 @@ path its rules don't allow), so boxed Claude can report the cause instead of gue
 | `/run/airlock-envoy-cred/state`, `.lock` | root, 0644 / 0600 | Locked or unlocked, until when; one verb at a time |
 | `/etc/airlock-envoy-mint/`, `apps/` | root:airlock-envoy-mint, 0750 | GitHub Apps (`apps/<name>`, a file key `apps/<name>.pem`, 0640) and `mint.conf` (0640, written by apply) |
 | `/run/airlock-envoy-mint/` | root, 0755 (tmpfiles.d) | `keys/` (root:airlock-envoy-mint 0750, unlocked keys 0440) and `.lock` are root's; `tokens/` (airlock-envoy-mint:airlock-envoy 2750, tokens 0640), `minted/` and `installations/` (0700) the mint account's |
-| `/usr/local/sbin/airlock-envoy-apply`, `airlock-envoy-cred`, `airlock-envoy-mint` | root, 0755 | The apply tool, the credential helper, the minter |
+| `/usr/local/sbin/airlock-envoy-apply`, `airlock-envoy-cred`, `airlock-envoy-mint`, `airlock-envoy-ca` | root, 0755 | The apply tool, the credential helper, the minter, the interception CA |
+| `/etc/airlock-envoy/intercept/` | root:airlock-envoy, 0750 | The interception set: `ca.crt` (0644) and `<host>.yaml` (0640, a leaf and its key as an SDS secret) |
 | `/etc/airlock-envoy/logrotate.conf` | root, 0644 | Log rotation, run by its own timer (not `/etc/logrotate.d`) |
 | `/usr/local/share/airlock-envoy/github-graphql.lua`, `git-protect.lua`, `mcp-tools.lua` | root, 0644 | The GitHub GraphQL write check; the push check of `protect`; the MCP tool check |
 | `/var/lib/airlock-envoy/logrotate.status` | root | Log rotation's state |
@@ -648,6 +669,7 @@ path its rules don't allow), so boxed Claude can report the cause instead of gue
 | `airlock-envoy-web.service` | The web Envoy, as `airlock-envoy-web`, enabled only while a listener lists `web` |
 | `airlock-envoy-logrotate.timer`, `.service` | Every 15 minutes, logrotate with `/etc/airlock-envoy/logrotate.conf` and its own state (`/var/lib/airlock-envoy/`) |
 | `airlock-envoy-cred-expire.timer`, `.service` | Every 30 s while unlocked: locks at the deadline. Started by `unlock`, stopped by `lock` |
+| `airlock-envoy-ca-check.timer`, `.service` | Daily: `airlock-envoy-ca check`; the unit fails 14 days before the interception CA expires (and when the set is broken) |
 | `airlock-envoy-mint.timer`, `.service` | Every 5 minutes, as `airlock-envoy-mint`: mints, renews and revokes App tokens. Enabled by apply while a line uses an App, and until every token is revoked after the last goes |
 
 ### Limits at a glance

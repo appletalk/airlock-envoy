@@ -528,6 +528,20 @@ r="$(tunnel "$E2" example.com example.org)"
 ck "web removed from the site file: unit stopped and disabled, config and drop-in gone: got '$r'" \
    '[ "$(x systemctl is-active airlock-envoy-web)" != active ] && [ "$(x systemctl is-enabled airlock-envoy-web 2>/dev/null)" != enabled ] && ! x test -e /etc/airlock-envoy-web/envoy.yaml && ! x test -e "$D" && [ "$r" = "200 403" ]'
 
+# The interception CA: the tool, its directory, the daily check under its unit's sandbox with no
+# set, a set (minted on a pseudo-terminal: it steps through), and a broken one (the unit fails).
+ck "interception CA: airlock-envoy-ca root 0755, intercept dir root:airlock-envoy 0750, check timer enabled and active" \
+   '[ "$(x stat -c %U:%G:%a /usr/local/sbin/airlock-envoy-ca)" = root:root:755 ] && [ "$(x stat -c %U:%G:%a /etc/airlock-envoy/intercept)" = root:airlock-envoy:750 ] && [ "$(x systemctl is-enabled airlock-envoy-ca-check.timer) $(x systemctl is-active airlock-envoy-ca-check.timer)" = "enabled active" ]'
+ck "interception CA: the check unit passes with no set" 'x systemctl start airlock-envoy-ca-check.service'
+x sh -c 'printf "mint\n\n\n" | script -qec "airlock-envoy-ca mint" /dev/null' >/dev/null 2>&1 || true
+ck "interception CA: minted on a terminal, the set root:airlock-envoy, the check unit passes" \
+   '[ "$(x stat -c %U:%G:%a /etc/airlock-envoy/intercept/ca.crt /etc/airlock-envoy/intercept/api.anthropic.com.yaml | tr "\n" " ")" = "root:airlock-envoy:644 root:airlock-envoy:640 " ] && x systemctl start airlock-envoy-ca-check.service && x journalctl -q -u airlock-envoy-ca-check.service | grep -q "interception CA valid until"'
+ck "interception CA: a plain user can't read the set or run status" \
+   '! x runuser -u client -- cat /etc/airlock-envoy/intercept/ca.crt >/dev/null 2>&1 && ! x runuser -u client -- /usr/local/sbin/airlock-envoy-ca status >/dev/null 2>&1'
+x rm -f /etc/airlock-envoy/intercept/platform.claude.com.yaml
+ck "interception CA: a broken set fails the check unit" '! x systemctl start airlock-envoy-ca-check.service && [ "$(x systemctl is-failed airlock-envoy-ca-check.service)" = failed ]'
+x systemctl reset-failed airlock-envoy-ca-check.service
+x sh -c 'rm -f /etc/airlock-envoy/intercept/*'
 # Plain HTTP with a credential: the helper, apply's checks, injection, and no secret in sight.
 httpget() {  # httpget <socket> <url>: a plain-HTTP request through a box socket, as $TUSER
   x runuser -u "$TUSER" -- bash -c 'socat TCP-LISTEN:3128,bind=127.0.0.1,reuseaddr,fork UNIX-CONNECT:"$0" &

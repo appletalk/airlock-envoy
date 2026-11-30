@@ -96,6 +96,12 @@ install -m 0755 -o root -g root "$repo/install/airlock-envoy-apply" /usr/local/s
 mv -f /usr/local/sbin/airlock-envoy-apply.new /usr/local/sbin/airlock-envoy-apply
 install -m 0755 -o root -g root "$repo/install/airlock-envoy-cred" /usr/local/sbin/airlock-envoy-cred.new
 mv -f /usr/local/sbin/airlock-envoy-cred.new /usr/local/sbin/airlock-envoy-cred
+# The interception CA (airlock-envoy-ca mint): the tool, and its set's directory, which root
+# writes and Envoy reads (the leaves' keys are in it). Nothing uses it until a listener
+# intercepts; its daily expiry check runs either way (no set: nothing to say).
+install -m 0755 -o root -g root "$repo/install/airlock-envoy-ca" /usr/local/sbin/airlock-envoy-ca.new
+mv -f /usr/local/sbin/airlock-envoy-ca.new /usr/local/sbin/airlock-envoy-ca
+install -d -m 0750 -o root -g airlock-envoy /etc/airlock-envoy/intercept
 # Log rotation (airlock-envoy-logrotate.timer runs logrotate with this, every 15 minutes).
 # Not in /etc/logrotate.d: its own timer and state, apart from the distribution's daily run.
 install -m 0644 -o root -g root "$repo/install/logrotate.conf" /etc/airlock-envoy/logrotate.conf.new
@@ -160,7 +166,8 @@ fi
 for u in airlock-envoy.service airlock-envoy-web.service airlock-envoy-proxy@.socket airlock-envoy-proxy@.service \
          airlock-envoy-logrotate.service airlock-envoy-logrotate.timer \
          airlock-envoy-cred-expire.service airlock-envoy-cred-expire.timer \
-         airlock-envoy-mint.service airlock-envoy-mint.timer; do
+         airlock-envoy-mint.service airlock-envoy-mint.timer \
+         airlock-envoy-ca-check.service airlock-envoy-ca-check.timer; do
   install -m 0644 "$repo/systemd/$u" "/etc/systemd/system/$u"
 done
 # Earlier versions' one global client: each listener's own drop-in (airlock-envoy-apply) has
@@ -171,6 +178,7 @@ rmdir /etc/systemd/system/airlock-envoy-proxy@.socket.d 2>/dev/null || true
 systemctl daemon-reload
 systemctl enable airlock-envoy.service
 systemctl enable --now airlock-envoy-logrotate.timer
+systemctl enable --now airlock-envoy-ca-check.timer
 # The --site file, as checked, goes in now: the units it needs are in place.
 if [ -n "$site" ]; then
   # The one it replaces is kept (site.conf.prev): an earlier version reads only that format.

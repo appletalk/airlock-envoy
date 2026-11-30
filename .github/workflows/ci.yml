@@ -4,7 +4,8 @@ name: ci
 #
 #   lint     shellcheck, the pinned and verified one claude-airlock vendors.
 #   checks   everything that needs no podman: the parser, the Lua checks, protect, credentials
-#            and App minting; the parser, protect-e2e, cred-e2e, mint-e2e and mcp-e2e with a real Envoy
+#            App minting and the interception CA; the parser, protect-e2e, cred-e2e, mint-e2e, mcp-e2e
+#            and the CA's Envoy part with a real Envoy
 #            installed by install-envoy.sh.
 #   install  the whole install in a systemd-booted container, per distribution.
 #   spike    t2 and the site checks from a box-shaped client, which builds on claude-airlock's
@@ -90,6 +91,9 @@ jobs:
       - run: test/cred-e2e.sh
       - run: test/mint.sh
       - run: test/mint-e2e.sh
+      - run: |
+          test/ca.sh | tee "$RUNNER_TEMP/ca.log"
+          if grep '^skip' "$RUNNER_TEMP/ca.log"; then exit 1; fi
       - run: test/mcp-e2e.sh
 
   install:

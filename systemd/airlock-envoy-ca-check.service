@@ -1,0 +1,34 @@
+[Unit]
+Description=Warn before the airlock Envoy interception CA expires (14 and 3 days ahead)
+Documentation=https://github.com/appletalk/airlock-envoy
+# Run by airlock-envoy-ca-check.timer. Exits 0 with no CA minted; 1 within 14 days of expiry, 2
+# within 3, expired, a broken set, or Envoy serving another certificate: the unit fails, for
+# an OnFailure= notifier (a drop-in of the site's own) or systemctl --failed.
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/airlock-envoy-ca check
+UMask=0077
+
+NoNewPrivileges=yes
+# DAC_OVERRIDE: Envoy's admin socket (the airlock-envoy account's, 0600) for what Envoy serves.
+CapabilityBoundingSet=CAP_DAC_OVERRIDE
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service

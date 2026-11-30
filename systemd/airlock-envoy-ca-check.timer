@@ -1,0 +1,12 @@
+[Unit]
+Description=Daily check of the airlock Envoy interception CA's expiry
+Documentation=https://github.com/appletalk/airlock-envoy
+
+[Timer]
+OnBootSec=15min
+OnCalendar=daily
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target

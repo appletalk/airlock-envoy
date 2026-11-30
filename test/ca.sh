@@ -1,0 +1,299 @@
+#!/bin/bash
+# airlock-envoy-ca: mint, rotate, status and check, then the set in a real Envoy (SDS files,
+# rotated in place) with Node (Claude Code's runtime, NODE_EXTRA_CA_CERTS) and Python (strict
+# X.509 by default) as clients. Runs as any user, no root: a copy of the tool with its paths
+# under a scratch directory, ownership changes dropped, its terminal a file of answers (prompts
+# to stderr) and its clock a file. Needs openssl; the Envoy part also envoy, node, python3,
+# curl (skipped, and said so, without them). Exits non-zero if any check fails.
+# Checks read "<condition> && ok ... || fail ...": ok always succeeds.
+# shellcheck disable=SC2015,SC2016  # SC2016: patterns match the tool's own text
+set -u
+cd "$(dirname "$0")/.." || exit
+command -v openssl >/dev/null || { echo "skipped: no openssl"; exit 3; }
+work="$(mktemp -d)"
+envoy_pid=""
+# shellcheck disable=SC2329  # run by the trap
+cleanup() { [ -z "$envoy_pid" ] || { kill "$envoy_pid" 2>/dev/null; wait "$envoy_pid" 2>/dev/null; }; rm -rf "$work"; }
+trap cleanup EXIT
+fails=0
+ok()   { echo "ok   $1"; }
+fail() { echo "FAIL $1"; fails=$((fails+1)); }
+D=$work/intercept
+PORT=18743
+
+# shellcheck disable=SC2016  # the tool's own text
+sed -e "s#^DIR=/etc/airlock-envoy/intercept\$#DIR=$D#" \
+    -e "s#^ADMIN=/run/airlock-envoy-internal/admin.sock\$#ADMIN=$work/admin.sock#" \
+    -e "s#^TTY=/dev/tty\$#TTY=$work/answers#" \
+    -e 's#^need_root() {.*#need_root() { :; }#' -e 's#^own() {.*#own() { :; }#' \
+    -e 's#{ exec 3<> "$TTY"; }#{ exec 3< "$TTY"; }#' -e 's#>&3$#>\&2#' \
+    -e 's#^    getent group airlock-envoy >/dev/null || die .*#    :#' \
+    -e "s#^now() { date +%s; }#now() { cat $work/clock 2>/dev/null || date +%s; }#" \
+    install/airlock-envoy-ca > "$work/ca"
+[ "$(grep -c "$work" "$work/ca")" = 4 ] && grep -q '^need_root() { :; }' "$work/ca" && grep -q '^own() { :; }' "$work/ca" \
+  && grep -q 'exec 3< "$TTY"' "$work/ca" && ! grep -q '>&3$' "$work/ca" && ! grep -q 'getent group' "$work/ca" \
+  || { echo "FAIL the test copy's substitutions didn't take"; exit 1; }
+ca() { bash "$work/ca" "$@"; }
+answer() { printf '%b' "$1" > "$work/answers"; }
+shm_dirs() { find /dev/shm -maxdepth 1 -user "$(id -u)" -name 'tmp.*' 2>/dev/null | sort; }
+leaf() { sed -n 's/^    certificate_chain: { inline_string: "\(.*\)" }$/\1/p' "$D/$1.yaml" | sed 's/\\n/\n/g'; }
+
+# The tool's hosts are apply's built-in anthropic group.
+b="$(sed -n "s/^BUILTIN='anthropic \(.*\)'\$/\1/p" install/airlock-envoy-apply | sed 's/:443//g')"
+t="$(sed -n 's/^HOSTS=(\(.*\)).*/\1/p' install/airlock-envoy-ca)"
+[ -n "$b" ] && [ "$b" = "$t" ] && ok "the hosts are apply's built-in anthropic group ($t)" || fail "hosts '$t' vs apply's '$b'"
+
+# --- dry run, refusals, stops -----------------------------------------------------------------
+out="$(ca mint --dry-run 2>&1)"; rc=$?
+[ "$rc" = 0 ] && [ ! -e "$D" ] && [[ "$out" == *"Step 5: install"* ]] && [[ "$out" == *"nameConstraints=critical,permitted;DNS:api.anthropic.com,permitted;DNS:platform.claude.com,excluded;IP:0.0.0.0/0.0.0.0,excluded;IP:::/::"* ]] \
+  && [[ "$out" == *"Dry run: nothing was made or changed."* ]] \
+  && ok "mint --dry-run: every step and its commands, nothing made" || fail "mint --dry-run (rc $rc): $out"
+out="$(bash install/airlock-envoy-ca rotate --dry-run 2>&1)"
+[[ "$out" == *"replacing the current set"* ]] && [[ "$out" == *"until it is"*"restarted with the new CA"* ]] \
+  && ok "rotate --dry-run (the installed tool, as a plain user) says running boxes break until restarted" || fail "rotate --dry-run: $out"
+for d in 0 398 x 9999; do
+  ca mint --dry-run --days "$d" >/dev/null 2>&1 && fail "--days $d accepted" || ok "--days $d refused"
+done
+before="$(shm_dirs)"
+rm -f "$work/answers"
+out="$(ca mint 2>&1)"; rc=$?
+[ "$rc" != 0 ] && [[ "$out" == *"needs a terminal"* ]] && [ -z "$(ls -A "$D" 2>/dev/null)" ] \
+  && ok "mint without a terminal: refused, nothing made" || fail "mint without a terminal (rc $rc): $out"
+for a in '\n' 'yes\n' '' 'mint\nx\n' 'mint\n' 'mint\n\nyes\n' 'mint\n\n'; do
+  answer "$a"
+  out="$(ca mint 2>&1)"; rc=$?
+  [ "$rc" != 0 ] && [[ "$out" == *"before step"*"nothing was installed"* ]] && [ -z "$(ls -A "$D" 2>/dev/null)" ] \
+    && [ "$(shm_dirs)" = "$before" ] \
+    && ok "mint answered '${a//\\n/|}': stopped, nothing installed, no temporary key left" || fail "mint answered '$a' (rc $rc): $out"
+done
+
+# --- mint -------------------------------------------------------------------------------------
+answer 'mint\n\n\n'
+out="$(ca mint 2>&1)"; rc=$?
+[ "$rc" = 0 ] && [[ "$out" == *"Installed: CA sha256 "* ]] && [[ "$out" == *"the probe outside the constraint is refused"* ]] \
+  && ok "mint answered mint, Enter, Enter: installed" || fail "mint (rc $rc): $out"
+[ "$(shm_dirs)" = "$before" ] && ok "no temporary directory left" || fail "temporary directories left: $(shm_dirs)"
+[ "$(find "$D" -mindepth 1 -printf '%f\n' | sort | tr '\n' ' ')" = "api.anthropic.com.yaml ca.crt platform.claude.com.yaml " ] \
+  && [ "$(stat -c %a "$D" "$D/ca.crt" "$D/api.anthropic.com.yaml" "$D/platform.claude.com.yaml" | tr '\n' ' ')" = "750 644 640 640 " ] \
+  && ok "the set: ca.crt 0644, a 0640 yaml per host, in a 0750 directory" || fail "the set: $(ls -la "$D")"
+[ "$(grep -c 'PRIVATE KEY-----' "$D/ca.crt")" = 0 ] && [ "$(grep -o 'BEGIN PRIVATE KEY' "$D/api.anthropic.com.yaml" | wc -l)" = 1 ] \
+  && [ "$(grep -o 'BEGIN PRIVATE KEY' "$D/platform.claude.com.yaml" | wc -l)" = 1 ] \
+  && ok "one private key per leaf file, none beside the CA certificate" || fail "private keys in the set"
+# The CA key is in none of the files: no installed key's public half is the CA's.
+ca_pub="$(openssl x509 -noout -pubkey -in "$D/ca.crt")"
+for h in api.anthropic.com platform.claude.com; do
+  k="$(sed -n 's/^    private_key: { inline_string: "\(.*\)" }$/\1/p' "$D/$h.yaml" | sed 's/\\n/\n/g' | openssl pkey -pubout)"
+  [ -n "$k" ] && [ "$k" != "$ca_pub" ] && [ "$k" = "$(leaf "$h" | openssl x509 -noout -pubkey)" ] \
+    && ok "$h: its key matches its certificate and is not the CA's" || fail "$h: key"
+done
+txt="$(openssl x509 -noout -text -in "$D/ca.crt")"
+[[ "$txt" == *"CA:TRUE, pathlen:0"* ]] && [[ "$txt" == *"Certificate Sign, CRL Sign"* ]] && [[ "$txt" == *"TLS Web Server Authentication"* ]] \
+  && [[ "$txt" == *"X509v3 Name Constraints: critical"* ]] && [[ "$txt" == *"DNS:api.anthropic.com"* ]] && [[ "$txt" == *"DNS:platform.claude.com"* ]] \
+  && [[ "$txt" == *"IP:0.0.0.0/0.0.0.0"* ]] && [[ "$txt" == *"IP:0:0:0:0:0:0:0:0/0:0:0:0:0:0:0:0"* ]] && [[ "$txt" == *"prime256v1"* ]] && [[ "$txt" == *"Subject Key Identifier"* ]] \
+  && ok "CA: P-256, pathlen 0, cert signing, serverAuth only, critical name constraints (the hosts; every IP excluded), SKI" || fail "CA extensions: $txt"
+for h in api.anthropic.com platform.claude.com; do
+  lt="$(leaf "$h" | openssl x509 -noout -text)"
+  leaf "$h" | openssl verify -x509_strict -purpose sslserver -verify_hostname "$h" -CAfile "$D/ca.crt" >/dev/null 2>&1 \
+    && [[ "$lt" == *"DNS:$h"* ]] && [[ "$lt" != *"DNS:$h, "* ]] && [[ "$lt" == *"CA:FALSE"* ]] && [[ "$lt" == *"Authority Key Identifier"* ]] \
+    && ok "$h: verifies strictly against ca.crt, its name the only SAN, not a CA, AKI set" || fail "$h leaf: $lt"
+done
+end_ca="$(date -d "$(openssl x509 -noout -enddate -in "$D/ca.crt" | cut -d= -f2)" +%s)"
+d=$(( (end_ca - $(date +%s)) / 86400 ))
+[ "$d" = 89 ] || [ "$d" = 90 ] && ok "valid 90 days" || fail "valid $d days"
+fp1="$(openssl x509 -noout -fingerprint -sha256 -in "$D/ca.crt")"
+out="$(ca status 2>&1)"
+[[ "$out" == *"${fp1#*=}"* ]] && [[ "$out" == *"leaf      api.anthropic.com"*"serial"* ]] && [[ "$out" != *BROKEN* ]] && [[ "$out" != *PRIVATE* ]] \
+  && [[ "$out" == *"not loaded"* ]] && ok "status: the CA's fingerprint, each leaf, Envoy not loaded, no key printed" || fail "status: $out"
+out="$(ca check 2>&1)"; rc=$?
+[ "$rc" = 0 ] && [[ "$out" == "interception CA valid until "*" days)" ]] && ok "check: exit 0, valid" || fail "check (rc $rc): $out"
+answer 'mint\n\n\n'
+out="$(ca mint 2>&1)"; rc=$?
+[ "$rc" != 0 ] && [[ "$out" == *"rotate replaces it"* ]] && [ "$(openssl x509 -noout -fingerprint -sha256 -in "$D/ca.crt")" = "$fp1" ] \
+  && ok "mint over an installed set: refused, unchanged" || fail "second mint (rc $rc): $out"
+
+# --- check against the clock --------------------------------------------------------------------
+clock() { echo "$1" > "$work/clock"; }
+clock $((end_ca - 15 * 86400)); out="$(ca check 2>&1)"; rc=$?
+[ "$rc" = 0 ] && ok "check 15 days before: exit 0" || fail "check 15 days before (rc $rc): $out"
+clock $((end_ca - 13 * 86400 - 3600)); out="$(ca check 2>&1)"; rc=$?
+[ "$rc" = 1 ] && [[ "$out" == "interception CA expires in 13 days "*"sudo airlock-envoy-ca rotate"* ]] \
+  && ok "check 13 days before: exit 1, the rotate command in the line" || fail "check 13 days before (rc $rc): $out"
+out="$(JOURNAL_STREAM=1:1 bash "$work/ca" check 2>&1)"
+[[ "$out" == "<4>interception CA expires in 13 days"* ]] && ok "check under systemd: a warning-priority journal line" || fail "check journal priority: $out"
+clock $((end_ca - 2 * 86400 - 3600)); out="$(JOURNAL_STREAM=1:1 bash "$work/ca" check 2>&1)"; rc=$?
+[ "$rc" = 2 ] && [[ "$out" == "<2>interception CA expires in 2 days"* ]] && ok "check 2 days before: exit 2, critical priority" || fail "check 2 days (rc $rc): $out"
+clock $((end_ca + 60)); out="$(ca check 2>&1)"; rc=$?
+[ "$rc" = 2 ] && [[ "$out" == *"EXPIRED"* ]] && ok "check after expiry: exit 2, EXPIRED" || fail "check expired (rc $rc): $out"
+rm -f "$work/clock"
+
+# --- rotate -----------------------------------------------------------------------------------
+cp -a "$D" "$work/set1"
+answer 'mint\n\nyes\n'
+out="$(ca rotate 2>&1)"; rc=$?
+[ "$rc" != 0 ] && [[ "$out" == *"the installed set is unchanged"* ]] && diff -r "$D" "$work/set1" >/dev/null \
+  && ok "rotate answered 'yes' at the install: stopped, the set unchanged" || fail "rotate stop (rc $rc): $out"
+answer 'mint\n\n\n'
+out="$(ca rotate 2>&1)"; rc=$?
+[ "$rc" != 0 ] && diff -r "$D" "$work/set1" >/dev/null && ok "rotate answered Enter at the install (needs the word): stopped" || fail "rotate Enter (rc $rc): $out"
+answer 'mint\n\nrotate\n'
+out="$(ca rotate --days 30 2>&1)"; rc=$?
+fp2="$(openssl x509 -noout -fingerprint -sha256 -in "$D/ca.crt")"
+[ "$rc" = 0 ] && [ "$fp2" != "$fp1" ] && [[ "$out" == *"Next: restart the boxes"* ]] \
+  && ! leaf api.anthropic.com | openssl verify -CAfile "$work/set1/ca.crt" >/dev/null 2>&1 \
+  && ok "rotate --days 30: a new CA, the old CA no longer verifies the leaves" || fail "rotate (rc $rc): $out"
+out="$(ca check 2>&1)"; rc=$?
+[ "$rc" = 0 ] && [[ "$out" == *"(29 days)"* || "$out" == *"(30 days)"* ]] && ok "check after rotate: 30 days" || fail "check after rotate (rc $rc): $out"
+rm -f "$D"/*; out="$(ca rotate --dry-run 2>&1)"; rc=$?
+answer 'mint\n\nrotate\n'; out="$(ca rotate 2>&1)"; rc=$?
+[ "$rc" != 0 ] && [[ "$out" == *"no set installed yet"* ]] && ok "rotate with no set: refused (mint)" || fail "rotate with no set (rc $rc): $out"
+out="$(ca check 2>&1)"; rc=$?
+[ "$rc" = 0 ] && [[ "$out" == *"no interception CA minted"* ]] && ok "check with no set: exit 0, says so" || fail "check no set (rc $rc): $out"
+out="$(ca status 2>&1)"
+[[ "$out" == "no interception CA minted"*"airlock-envoy-ca mint" ]] && ok "status with no set: says so" || fail "status no set: $out"
+
+# --- broken sets ------------------------------------------------------------------------------
+cp -a "$work/set1/." "$D/"
+rm "$D/platform.claude.com.yaml"
+out="$(ca status 2>&1)"; c="$(ca check 2>&1)"; rc=$?
+[[ "$out" == *"platform.claude.com"*"BROKEN: missing"* ]] && [[ "$out" == *"The set is broken"* ]] && [ "$rc" = 2 ] && [[ "$c" == *"broken"* ]] \
+  && ok "a leaf missing: status BROKEN, check exit 2" || fail "leaf missing (rc $rc): $out / $c"
+cp -a "$work/set1/." "$D/"
+answer 'mint\n\nrotate\n'; ca rotate >/dev/null 2>&1; cp "$work/set1/ca.crt" "$D/ca.crt"
+out="$(ca status 2>&1)"; c="$(ca check 2>&1)"; rc=$?
+[[ "$out" == *"BROKEN: not-issued-by-ca.crt"* ]] && [ "$rc" = 2 ] && ok "leaves of one CA, ca.crt of another (a rotate killed midway): broken, exit 2" || fail "mixed set (rc $rc): $out"
+cp -a "$work/set1/." "$D/"
+k2="$(mktemp)"; openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$k2" 2>/dev/null
+other="$(awk '{ printf "%s\\n", $0 }' "$k2")"; rm -f "$k2"
+sed -i "s#^    private_key: { inline_string: \".*\" }\$#    private_key: { inline_string: \"$other\" }#" "$D/api.anthropic.com.yaml"
+out="$(ca status 2>&1)"; ca check >/dev/null 2>&1; rc=$?
+[[ "$out" == *"api.anthropic.com"*"BROKEN: key-mismatch"* ]] && [ "$rc" = 2 ] && ok "a leaf with another key: broken, exit 2" || fail "key mismatch (rc $rc): $out"
+cp -a "$work/set1/." "$D/"; : > "$D/.new.AbC123"; : > "$D/notes.txt"
+out="$(ca status 2>&1)"; ca check >/dev/null 2>&1; rc=$?
+[[ "$out" == *"stray"*".new.AbC123"* ]] && [[ "$out" == *"stray"*"notes.txt"* ]] && [ "$rc" = 0 ] \
+  && ok "stray files: status names them, check still exit 0" || fail "stray (rc $rc): $out"
+rm -f "$D/.new.AbC123" "$D/notes.txt"
+
+# --- the guard: a CA that would vouch for another name is never installed -----------------------
+sed 's#-addext "nameConstraints=critical${constraints},excluded;IP:0.0.0.0/0.0.0.0,excluded;IP:::/::"#-addext "nsComment=test"#' \
+  "$work/ca" > "$work/ca-unconstrained"
+rm -rf "$work/d2"; sed -i "s#^DIR=$D\$#DIR=$work/d2#" "$work/ca-unconstrained"
+answer 'mint\n\n\n'; out="$(bash "$work/ca-unconstrained" mint 2>&1)"; rc=$?
+! grep -q nameConstraints "$work/ca-unconstrained" && [ "$rc" != 0 ] && [[ "$out" == *"vouched for a name outside its constraint"* ]] \
+  && [ -z "$(ls -A "$work/d2" 2>/dev/null)" ] && [ "$(shm_dirs)" = "$before" ] \
+  && ok "a CA without the name constraint: the probe verifies, nothing installed" || fail "unconstrained guard (rc $rc): $out"
+
+# --- in Envoy, with Node and Python as the clients -----------------------------------------------
+for t in envoy node python3 curl; do
+  command -v "$t" >/dev/null || { echo "skip the Envoy part: no $t"; echo "$fails failed"; [ "$fails" = 0 ]; exit; }
+done
+mkdir -p "$work/served"; cp -a "$work/set1/." "$D/"
+# Envoy reads the leaves as SDS files, watching the directory as airlock-envoy-apply will.
+envoy_conf() {  # envoy_conf <dir Envoy reads>
+  printf 'node: { id: test, cluster: test }\n'
+  printf 'admin: { address: { pipe: { path: %s, mode: 0600 } } }\n' "$work/admin.sock"
+  printf 'static_resources:\n  listeners:\n  - name: tls\n'
+  printf '    address: { socket_address: { address: 127.0.0.1, port_value: %s } }\n' "$PORT"
+  printf '    listener_filters: [ { name: envoy.filters.listener.tls_inspector, typed_config: { "@type": type.googleapis.com/envoy.extensions.filters.listener.tls_inspector.v3.TlsInspector } } ]\n'
+  printf '    filter_chains:\n'
+  local h
+  for h in api.anthropic.com platform.claude.com; do
+    cat <<EOF
+    - filter_chain_match: { server_names: ["$h"] }
+      transport_socket:
+        name: envoy.transport_sockets.tls
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
+          common_tls_context:
+            tls_params: { tls_minimum_protocol_version: TLSv1_3 }
+            tls_certificate_sds_secret_configs:
+            - name: intercept-$h
+              sds_config: { path_config_source: { path: "$1/$h.yaml", watched_directory: { path: "$1" } } }
+      filters:
+      - name: envoy.filters.network.http_connection_manager
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+          stat_prefix: t
+          route_config: { virtual_hosts: [ { name: v, domains: ["*"], routes: [ { match: { prefix: "/" }, direct_response: { status: 200, body: { inline_string: "ok $h" } } } ] } ] }
+          http_filters: [ { name: envoy.filters.http.router, typed_config: { "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router } } ]
+EOF
+  done
+}
+start_envoy() {  # start_envoy <dir>
+  [ -z "$envoy_pid" ] || { kill "$envoy_pid"; wait "$envoy_pid" 2>/dev/null; envoy_pid=""; }
+  rm -f "$work/admin.sock"
+  envoy_conf "$1" > "$work/envoy.yaml"
+  envoy -c "$work/envoy.yaml" --disable-hot-restart --concurrency 1 -l error > "$work/envoy.log" 2>&1 &
+  envoy_pid=$!
+  local _; for _ in $(seq 100); do
+    [ -S "$work/admin.sock" ] && curl -fsS --unix-socket "$work/admin.sock" http://localhost/ready >/dev/null 2>&1 && return 0
+    sleep 0.1
+  done
+  echo "Envoy did not start:"; tail -5 "$work/envoy.log"; return 1
+}
+# node_get <host> [ca file]: "<status> <body> <serial>", or "ERR <code>"
+node_get() {
+  NODE_EXTRA_CA_CERTS=${2:-} node -e '
+    const [host, port] = process.argv.slice(1);
+    const req = require("https").get({ host: "127.0.0.1", port, servername: host, headers: { host } }, r => {
+      const serial = r.socket.getPeerCertificate().serialNumber.toLowerCase().replace(/^0+/, "");
+      let d = ""; r.on("data", c => d += c); r.on("end", () => console.log(r.statusCode, d, serial));
+    });
+    req.on("error", e => console.log("ERR", e.code));' "$1" "$PORT" 2>&1
+}
+py_get() {  # py_get <host> <ca file>: python3's default context (strict X.509 on 3.13+)
+  python3 -I -c '
+import socket, ssl, sys
+host, port, ca = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+ctx = ssl.create_default_context(cafile=ca)
+strict = bool(ctx.verify_flags & getattr(ssl.VerifyFlags, "VERIFY_X509_STRICT", 0))
+try:
+    with socket.create_connection(("127.0.0.1", port)) as s, ctx.wrap_socket(s, server_hostname=host) as t:
+        print("ok", t.version(), "strict" if strict else "not-strict")
+except ssl.SSLError as e:
+    print("ERR", e.reason)' "$1" "$PORT" "$2" 2>&1
+}
+serial() { leaf "$1" | openssl x509 -noout -serial | cut -d= -f2 | tr 'A-F' 'a-f' | sed 's/^0*//'; }
+
+if start_envoy "$D"; then
+  ok "Envoy $(envoy --version | grep -o '[0-9]*\.[0-9]*\.[0-9]*' | head -1) loads the set as SDS files"
+  for h in api.anthropic.com platform.claude.com; do
+    r="$(node_get "$h" "$D/ca.crt")"
+    [ "$r" = "200 ok $h $(serial "$h")" ] && ok "Node with NODE_EXTRA_CA_CERTS: $h verified, served by this set's leaf" || fail "Node $h: $r"
+    r="$(py_get "$h" "$D/ca.crt")"
+    [[ "$r" == "ok TLSv1.3"* ]] && ok "Python ($r): $h verified" || fail "Python $h: $r"
+  done
+  r="$(node_get api.anthropic.com)"
+  [[ "$r" == "ERR UNABLE_TO_VERIFY_LEAF_SIGNATURE" || "$r" == "ERR SELF_SIGNED_CERT_IN_CHAIN" || "$r" == ERR\ * ]] \
+    && ok "Node without the CA: refused ($r)" || fail "Node without the CA: $r"
+  curl -fsS --max-time 5 --resolve "api.anthropic.com:$PORT:127.0.0.1" "https://api.anthropic.com:$PORT/" >/dev/null 2>&1 \
+    && fail "curl with the system trust store accepted the leaf" || ok "curl with the system trust store: refused"
+  out="$(ca status 2>&1)"
+  [[ "$out" == *"api.anthropic.com"*"serves this leaf"* ]] && [[ "$out" == *"platform.claude.com"*"serves this leaf"* ]] \
+    && ok "status: Envoy serves this set (its /certs)" || fail "status with Envoy: $out"
+  ca check >/dev/null 2>&1 && ok "check with Envoy serving the set: exit 0" || fail "check with Envoy serving"
+
+  old_api="$(serial api.anthropic.com)"
+  answer 'mint\n\nrotate\n'; ca rotate >/dev/null 2>&1 || fail "rotate with Envoy running"
+  new_api="$(serial api.anthropic.com)"
+  r=""; for _ in $(seq 50); do r="$(node_get api.anthropic.com "$D/ca.crt")"; [ "$r" = "200 ok api.anthropic.com $new_api" ] && break; sleep 0.1; done
+  [ "$r" = "200 ok api.anthropic.com $new_api" ] && [ "$new_api" != "$old_api" ] \
+    && ok "rotate: Envoy serves the new leaf without a restart (Node with the new CA)" || fail "after rotate: $r"
+  r="$(node_get api.anthropic.com "$work/set1/ca.crt")"
+  [[ "$r" == ERR\ * ]] && ok "rotate: a client still trusting the old CA fails ($r)" || fail "old CA after rotate: $r"
+  r="$(node_get platform.claude.com "$D/ca.crt")"
+  [ "$r" = "200 ok platform.claude.com $(serial platform.claude.com)" ] && ok "rotate: platform.claude.com's new leaf too" || fail "platform after rotate: $r"
+
+  # Envoy reading a copy that falls behind: status and check notice.
+  cp -a "$D/." "$work/served/"
+  start_envoy "$work/served" || fail "Envoy on the copy"
+  answer 'mint\n\nrotate\n'; ca rotate >/dev/null 2>&1
+  out="$(ca status 2>&1)"; c="$(ca check 2>&1)"; rc=$?
+  [[ "$out" == *"serves ANOTHER certificate"* ]] && [ "$rc" = 2 ] && [[ "$c" == *"Envoy serves another certificate"* ]] \
+    && ok "Envoy serving an older set: status says so, check exit 2" || fail "stale Envoy (rc $rc): $out / $c"
+  ! grep -qi 'PRIVATE KEY' "$work/envoy.log" && ok "no key in Envoy's log" || fail "a key in Envoy's log"
+else
+  fail "Envoy did not start with the set"
+fi
+
+echo "$fails failed"
+[ "$fails" = 0 ]

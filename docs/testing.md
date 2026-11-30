@@ -19,6 +19,7 @@ suites, which need no podman.
 | `test/cred-backends.sh` | Pass credentials, no root or podman: unlock, lock, expiry on both clocks, migrate, all-or-nothing, who may run what |
 | `test/cred-e2e.sh` | Pass credentials in a real Envoy: 423 while locked, the token after unlock and the 423 after lock without a restart (needs envoy, python3, openssl, curl) |
 | `test/mint.sh` | GitHub App minting against a stand-in App API (`test/fake-github-app.py`: TLS, checks each JWT's RS256 signature with the App's key): each line's repos and permissions, renewal, revocation, locked and refused keys (needs python3, openssl, curl) |
+| `test/ca.sh` | The interception CA (`airlock-envoy-ca`): the dry run, every stop before a step (nothing installed, no key left), mint and rotate, the certificates' extensions and name constraints, the guard that refuses a CA vouching for another name, `status` and `check` against the clock and on broken sets; then the set in a real Envoy as SDS files, with Node (`NODE_EXTRA_CA_CERTS`) and Python as clients, rotated without a restart, and an Envoy left on an older set noticed (needs openssl; the Envoy part also envoy, node, python3, curl) |
 | `test/mint-e2e.sh` | GitHub App credentials in a real Envoy: locked, unlocked through `unlock`, each route its own live token, the read route's token read-only, lock revoking (needs envoy, python3, openssl, curl) |
 | `luajit test/mcp-tools-check.lua` | The MCP tool check of `tools` and `deny-tools`: bodies, replies, worst-case time |
 | `test/mcp-e2e.sh` | The `mcp` rules in a real Envoy against a stand-in MCP server (`test/mcp-up.py`, TLS): JSON and event-stream answers, the session header, the GET stream and its idle close, DELETE, every refusal with nothing upstream, the tool lists, the rate limit, a locked credential, a POST stream past 120 s (needs envoy, python3, openssl, curl; a little over 2 minutes, `LONG=<seconds>` shortens it) |
@@ -46,7 +47,7 @@ it) in parallel. Alongside them it runs shellcheck, the site-details checks
 (`scripts/private-names-check --tree HEAD`, skipped without a private pattern list, and the
 checker's own tests, `test/private-names-check-test.sh`), the parser, the GraphQL check, the
 `protect` checks, the MCP checks (`mcp-tools-check.lua`, `mcp-e2e.sh`), the pass credential suites (`cred-backends`, `cred-e2e`), the App suites
-(`mint`, `mint-e2e`), t2 and the site checks, then prints each suite's result and time. The
+(`mint`, `mint-e2e`), the interception CA (`ca`), t2 and the site checks, then prints each suite's result and time. The
 suites besides the install tests run one after another; about four minutes in all (the MCP
 end-to-end test streams for over two) on a
 20-thread workstation.
