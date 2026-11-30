@@ -551,11 +551,11 @@ ino="$(x stat -c %i "$S")"
 site "intercept c-anthropic anthropic prepare"
 out="$(x airlock-envoy-apply 2>&1)" && rc=0 || rc=$?
 ck "intercept prepare: applied; the CA beside the socket (root 0644, the client reads it) and in /etc, the set's own" \
-   '[ "$rc" = 0 ] && x cmp -s /etc/airlock-envoy/intercept/ca.crt "$CA_RUN" && x cmp -s /etc/airlock-envoy/intercept/ca.crt "$CA_ETC" && [ "$(x stat -c %U:%G:%a "$CA_RUN")" = root:root:644 ] && x runuser -u client -- cat "$CA_RUN" >/dev/null'
+   '[ "$rc" = 0 ] && [ "$(xsum /etc/airlock-envoy/intercept/ca.crt)" = "$(xsum "$CA_RUN")" ] && [ "$(xsum /etc/airlock-envoy/intercept/ca.crt)" = "$(xsum "$CA_ETC")" ] && [ "$(x stat -c %U:%G:%a "$CA_RUN")" = root:root:644 ] && x runuser -u client -- cat "$CA_RUN" >/dev/null'
 ck "intercept prepare: the socket not recreated, ca.conf beside client.conf, Envoy's config without interception" \
    '[ "$(x stat -c %i "$S")" = "$ino" ] && x test -f /etc/systemd/system/airlock-envoy-proxy@c-anthropic.socket.d/ca.conf && ! x grep -q icept- /etc/airlock-envoy/envoy.yaml'
 x systemctl restart airlock-envoy-proxy@c-anthropic.socket
-ck "a socket's start copies its CA in again" 'x cmp -s /etc/airlock-envoy/intercept/ca.crt "$CA_RUN"'
+ck "a socket's start copies its CA in again" '[ "$(xsum /etc/airlock-envoy/intercept/ca.crt)" = "$(xsum "$CA_RUN")" ]'
 ino="$(x stat -c %i "$S")"
 site "intercept c-anthropic anthropic on"
 out="$(x airlock-envoy-apply 2>&1)" && rc=0 || rc=$?
@@ -564,7 +564,7 @@ ck "intercept on: applied, Envoy active with the intercepting listeners, the soc
 fp1="$(x sha256sum "$CA_RUN" | cut -c1-64)"
 x sh -c 'printf "mint\n\nrotate\n" | script -qec "airlock-envoy-ca rotate" /dev/null' >/dev/null 2>&1 || true
 ck "rotate: the new CA published beside the socket (airlock-envoy-ca runs --publish-ca)" \
-   '[ "$(x sha256sum "$CA_RUN" | cut -c1-64)" != "$fp1" ] && x cmp -s /etc/airlock-envoy/intercept/ca.crt "$CA_RUN" && x cmp -s /etc/airlock-envoy/intercept/ca.crt "$CA_ETC"'
+   '[ "$(x sha256sum "$CA_RUN" | cut -c1-64)" != "$fp1" ] && [ "$(xsum /etc/airlock-envoy/intercept/ca.crt)" = "$(xsum "$CA_RUN")" ] && [ "$(xsum /etc/airlock-envoy/intercept/ca.crt)" = "$(xsum "$CA_ETC")" ]'
 site
 out="$(x airlock-envoy-apply 2>&1)" && rc=0 || rc=$?
 ck "no intercept line: the CA gone from beside the socket and from /etc, Envoy's config without interception" \
