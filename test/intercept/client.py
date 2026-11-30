@@ -9,6 +9,9 @@ Usage: client.py sse <proxy-port> <cafile>   a streamed /v1/messages through the
                                              CONNECT to <authority>, then TLS with <server name>
                                              trusting <cafile> only; prints the CONNECT status and
                                              whether the TLS handshake (so our CA) succeeded
+       client.py noread <proxy-port> <cafile> <tunnels> <seconds>
+                                             that many tunnels, each a GET /v1/big whose answer
+                                             is never read (a small receive buffer), held open
        client.py hog <proxy-port> <cafile> <tunnels> <MiB>
                                              that many tunnels, each a POST whose body stops one
                                              byte short of its length (held by Envoy, never
@@ -128,3 +131,21 @@ elif mode == "connect":
         except (OSError, ssl.SSLError) as e:
             tls = "failed: " + type(e).__name__
     print(json.dumps({"connect": status, "tls": tls}))
+elif mode == "noread":
+    n, secs = int(sys.argv[4]), float(sys.argv[5])
+    held = []
+    for i in range(n):
+        s = socket.socket()
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        s.settimeout(10)
+        s.connect(("127.0.0.1", port))
+        s.sendall(b"CONNECT api.anthropic.com:443 HTTP/1.1\r\nHost: api.anthropic.com:443\r\n\r\n")
+        head = b""
+        while b"\r\n\r\n" not in head:
+            head += s.recv(1)
+        t = ctx.wrap_socket(s, server_hostname="api.anthropic.com")
+        t.sendall(b"GET /v1/big HTTP/1.1\r\nHost: api.anthropic.com\r\n\r\n")
+        held.append(t)
+    time.sleep(secs)
+    print(json.dumps({"tunnels": n}))
+

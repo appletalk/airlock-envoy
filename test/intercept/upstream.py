@@ -11,6 +11,7 @@ Listens on an ephemeral loopback port over TLS (the port goes to <port-file>), H
                            otherwise one JSON answer. Counted in <count-file>.
 - POST /v1/oauth/token     200 JSON
 - GET  /v1/ws (Upgrade: websocket)  101, then echoes one text frame
+- GET  /v1/big             200, 256 MiB of JSON-ish bytes (for a box that stops reading)
 """
 import base64
 import hashlib
@@ -67,6 +68,17 @@ class H(BaseHTTPRequestHandler):
             self.send_json({"data": [], "saw_authorization": "authorization" in self.headers,
                             "host": self.headers.get("host"),
                             "accept_encoding": self.headers.get("accept-encoding")})
+        elif self.path.split("?")[0] == "/v1/big":
+            self.send_response(200)
+            self.send_header("content-type", "application/octet-stream")
+            self.send_header("content-length", str(256 << 20))
+            self.end_headers()
+            block = b"x" * (1 << 20)
+            try:
+                for _ in range(256):
+                    self.wfile.write(block)
+            except OSError:
+                pass
         elif self.path == "/v1/ws" and self.headers.get("upgrade", "").lower() == "websocket":
             key = self.headers["sec-websocket-key"]
             acc = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest())

@@ -4,7 +4,6 @@
 -- family of rules does there: off, log (a request a rule would refuse passes; its log line says
 -- which rule, in "would_refuse") or enforce (refused with 400 invalid_request_error, never sent
 -- upstream; its log line says which rule, in "refused", and the type that tripped it).
--- (A "type" value over 128 bytes anywhere is refused as unreadable: real ones are short.)
 --
 -- paths: the endpoints Claude Code uses (PATHS below, per host), method and path without the
 -- query. A DRAFT list, written from the lab's summary (2026-11-30): run it on log first and
@@ -281,9 +280,10 @@ end
 function M.check_body(s)
   local ctx = { types = {}, count = 0, n = 0 }
   escaped_left = M.MAX_ESCAPED
-  masked = (s:gsub("\\.", "xx"))
+  -- Not an object: refused before any copy is made.
   local i = ws(s, 1)
   if byte(s, i) ~= 123 then error("not a JSON object") end
+  masked = (s:gsub("\\.", "xx"))
   local ok, r = pcall(walk, s, i, 1, ctx, false, nil)
   masked = ""
   if not ok then error(r, 0) end

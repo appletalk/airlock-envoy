@@ -222,6 +222,19 @@ held=$(( $(jq -r .tunnels <<< "$out" 2>/dev/null || echo 0) - $(jq -r .cut <<< "
 for _ in $(seq 60); do code=$(post "$PXA" /v1/messages '{"model":"claude-test","messages":[]}'); [ "$code" = 200 ] && break; sleep 0.5; done
 [ "$code" = 200 ] && ok "once the held requests time out, a model call passes again" || fail "after the hog: $code"
 
+# 8e2. Answers a box stops reading: 16 tunnels each asking for 256 MiB and reading none of it.
+# Each connection buffers about 1 MiB toward the box, not the request limit; Envoy grows by
+# tens of megabytes, not hundreds. And a request over 16 MiB is refused before it's checked.
+base=$(awk '/VmRSS/ { print $2 }' "/proc/$envoy_pid/status")
+( while kill -0 "$envoy_pid" 2>/dev/null; do awk '/VmRSS/ { print $2 }' "/proc/$envoy_pid/status"; sleep 0.2; done > noread-rss.txt ) & sampler=$!
+python3 -I "$repo/test/intercept/client.py" noread "$PXA" "$CA" 16 6 > /dev/null 2>&1
+kill "$sampler" 2>/dev/null; wait "$sampler" 2>/dev/null
+grow=$(( $(sort -n noread-rss.txt | tail -1) - base ))
+[ "$grow" -lt 102400 ] && ok "16 answers of 256 MiB unread: Envoy grew $((grow / 1024)) MiB (about 1 MiB a connection held back)" || fail "unread answers: Envoy grew $grow kB"
+python3 -I -c 'import json; print(json.dumps({"model":"m","messages":[{"role":"user","content":"x" * (17 << 20)}]}))' > over.json
+code=$(cx "$PXA" -o /dev/null -w '%{http_code}' -H 'content-type: application/json' --data-binary @over.json https://api.anthropic.com/v1/messages)
+[ "$code" = 413 ] && ok "a 17 MiB request: 413, over the request limit" || fail "17 MiB request: $code"
+
 # 8f. Upstream variants, each with its own short Envoy run of the same config: a certificate for
 # another name (signed by the trusted CA), a server with X25519 only (no post-quantum hybrid),
 # and an HTTP/2 server (the pass path over HTTP/2 end to end).
@@ -278,7 +291,9 @@ if [ -n "${LOAD:-}" ]; then
   kill "$sampler" 2>/dev/null; wait "$sampler" 2>/dev/null
   idle=$(awk '/VmRSS/ { print $2 }' "/proc/$envoy_pid/status"); lpeak=$(sort -n load-rss.txt | tail -1)
   lfail=$(grep -vc '^200$' load-codes.txt)
-  [ "$lpeak" -lt 4194304 ] && kill -0 "$envoy_pid" 2>/dev/null \
+  # Not a fixed truth about every host, but what the docs promise for this shape: well under the
+  # unit's 4 GiB (without the collection after each check, three rounds already reached 3.7).
+  [ "$lpeak" -lt 2621440 ] && [ "$lfail" = 0 ] && kill -0 "$envoy_pid" 2>/dev/null \
     && ok "load (${WORKERS:-1} workers, 3 listeners x 16 x $LOAD rounds of 15 MiB): peak RSS $((lpeak / 1024)) MiB, idle after $((idle / 1024)) MiB, $lfail of $(wc -l < load-codes.txt) not 200" \
     || fail "load: peak $lpeak kB, idle $idle kB, $lfail failed"
 fi

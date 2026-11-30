@@ -283,6 +283,25 @@ do
   ok(resp == "400", "metadata that can't be written: refused (check-error), the answer still sent")
 end
 
+-- nothing of a body stays on the Lua heap once its check is over: refused, malformed or passed
+do
+  local n = 16 * 1048576
+  local make = {
+    { "not an object", function() return "[" .. string.rep("x", n) .. "]" end },
+    { "a BOM first", function() return "\239\187\191{" .. string.rep("x", n) .. "}" end },
+    { "malformed", function() return '{"a":"' .. string.rep("x", n) .. '" "b":1}' end },
+    { "valid", function() return '{"a":"' .. string.rep("x", n) .. '"}' end },
+  }
+  for _, c in ipairs(make) do
+    collectgarbage("collect"); collectgarbage("collect")
+    local base = collectgarbage("count")
+    do local body = c[2](); pcall(T.check_body, body) end
+    collectgarbage("collect"); collectgarbage("collect")
+    local kb = collectgarbage("count") - base
+    ok(kb < 8192, string.format("after a 16 MiB body (%s): %.0f KiB left on the heap (LuaJIT keeps a few MiB of its own; a kept copy would be 16)", c[1], kb))
+  end
+end
+
 -- ---- usage --------------------------------------------------------------------------------------
 local found = T.scan_usage({ 'data: {"usage":{"input_tokens":12,"cache_read_inp', 'ut_tokens":7}}\n',
   'data: {"text":"\\"output_tokens\\": 999"}\n', 'data: {"usage":{"output_tokens":34}}\n' }, {})

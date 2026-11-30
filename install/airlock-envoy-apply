@@ -2038,7 +2038,6 @@ icept_listeners() {
       cat <<EOF
   - name: "$id"
     internal_listener: {}
-    per_connection_buffer_limit_bytes: $ICEPT_MAX_BODY
     filter_chains:
     - transport_socket:
         name: envoy.transport_sockets.tls
@@ -2084,6 +2083,9 @@ EOF
             virtual_hosts:
             - name: "$h"
               domains: ["$h", "$h:443"]
+              # The request is buffered whole for the check, up to this; the connection's own
+              # buffer stays at Envoy's 1 MiB, so an answer the box stops reading isn't piled up.
+              request_body_buffer_limit: $ICEPT_MAX_BODY
               routes:
               # No upgrades: a WebSocket's frames would not be read (the lab saw none). Envoy itself
               # answers an upgrade it isn't set up for (403) before this route, and drops an h2c

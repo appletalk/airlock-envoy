@@ -242,7 +242,9 @@ intercept agent-web anthropic prepare
   its `web` profile refuses those names as server names. Addresses are another matter: through
   `web` a box can use a name of its own that resolves to Anthropic's servers. Add Anthropic's
   published inbound address ranges (its API docs list them) to `internal-net` (web then refuses them for every listener; the
-  `@anthropic` tunnels are unaffected). An Anthropic address given as an IP entry, or a site
+  `@anthropic` tunnels are unaffected). Through `web` a box also chooses the server name: a
+  name that fronts for Anthropic on a shared edge, or an encrypted inner name (ECH), would not
+  be recognised. An Anthropic address given as an IP entry, or a site
   fronting for Anthropic, can't be recognised either: don't list one.
 - **Bounds**, per intercepting listener: the box's side is HTTP/1.1 only (Claude Code's own
   choice; HTTP/2 would let one connection hold many requests), a request up to 16 MiB arriving
@@ -254,7 +256,7 @@ intercept agent-web anthropic prepare
   requests, 20 worker threads, nine rounds: Envoy peaked at 1.9 GiB and stayed there. Nothing acts site-wide, so one box's load doesn't make another
   listener refuse. The check runs on Envoy's worker threads, which every listener shares: the
   worst 16 MiB body costs under 0.7 s of one (measured with the compiler off, as in
-  Envoy), so a box sending such bodies on all 16 connections can slow other listeners while it
+  Envoy, on a current desktop CPU; a slower one takes longer), so a box sending such bodies on all 16 connections can slow other listeners while it
   does. The unit's `MemoryMax` (4G) is the host's
   backstop.
 
