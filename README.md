@@ -235,7 +235,8 @@ intercept agent-web anthropic prepare
   Control's event upload is exempt from the reach-out rules. Any error in the check refuses.
 - **Make it fail closed for the users you want inspected:** `intercept-required on agent agent-web`
   (one line, every user on it). Apply then refuses the site file if any listener of theirs that
-  reaches Anthropic has no `intercept` line, or one below the level (`prepare` accepts prepare
+  reaches Anthropic (the two hosts, `web`, or any other name under Anthropic's domains) has no
+  `intercept` line, or one below the level (`prepare` accepts prepare
   or on, for the rollout; `on` refuses a listener left in prepare), and if a named user has no
   listener at all. A new listener, or one a user's boxes use that the site forgot, is caught
   at `--check`, not found later on the plain tunnel. Without the line nothing changes.

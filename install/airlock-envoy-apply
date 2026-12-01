@@ -799,10 +799,15 @@ check_intercept() {
 }
 check_intercept
 # intercept-required <level> <user>...: every listener of those users that reaches Anthropic
-# (either built-in host) intercepts, at that level or above (prepare: prepare or on; on: on).
+# (either built-in host, web, or any destination or http line under Anthropic's domains) intercepts, at that level or above (prepare: prepare or on; on: on).
 # Fail closed for a site that wants its agents inspected: a new listener, or one an agent's
 # boxes use that the site forgot, is refused here rather than left on the plain tunnel. A
 # named user with no listener at all is refused too (a typo would otherwise check nothing).
+icept_domain() {  # icept_domain <host>: under one of Anthropic's domains
+  local n
+  for n in $ICEPT_DOMAINS; do [[ "$1" != "$n" && "$1" != *".$n" ]] || return 0; done
+  return 1
+}
 check_intercept_required() {
   local u l d found reach
   [ -n "$IC_REQ_AT" ] || return 0
@@ -812,9 +817,14 @@ check_intercept_required() {
       [ "${CLIENT[$l]:-}" = "$u" ] || continue
       found=1 reach=0
       for d in ${BUILTIN#anthropic }; do [[ " ${DESTS[$l]} " != *" $d "* ]] || reach=1; done
+      # Other ways to Anthropic count too: web (it refuses Anthropic's names only on an
+      # intercepting listener), and any destination or http line under Anthropic's domains.
+      [ -z "${WEB[$l]:-}" ] || reach=1
+      for d in ${DESTS[$l]}; do icept_domain "${d%:*}" && reach=1; done
+      for d in ${HDESTS[$l]:-}; do icept_domain "${HTTP_HOST[$d]}" && reach=1; done
       [ "$reach" = 1 ] || continue
       [ -n "${INTERCEPT[$l]:-}" ] \
-        || die "$IC_REQ_AT: $u's listener $l reaches Anthropic without an intercept line (intercept $l anthropic $IC_REQ_LEVEL)"
+        || die "$IC_REQ_AT: $u's listener $l reaches Anthropic (its hosts, web, or another name under its domains) without an intercept line (intercept $l anthropic $IC_REQ_LEVEL)"
       [ "$IC_REQ_LEVEL" != on ] || [ "${INTERCEPT[$l]}" = on ] \
         || die "$IC_REQ_AT: $u's listener $l intercepts at prepare, and intercept-required asks for on (${IC_AT[$l]})"
     done
