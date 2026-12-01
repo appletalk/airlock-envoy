@@ -185,6 +185,7 @@ That gives alice a socket at `/run/airlock-envoy/alice/infra.sock`. A fuller exa
 | `http <host> rules <preset> ...` | Site-wide: defines a plain-HTTP destination. |
 | `log-journal on\|off` | Site-wide: every access log line also goes to the journal (default off). See [docs/audit-log.md](docs/audit-log.md#the-journal-copy). |
 | `intercept <listener> anthropic prepare\|on [paths off\|log\|enforce] [content off\|log\|enforce]` | Decrypt that listener's tunnels to the built-in `anthropic` hosts. See [Interception](#interception). |
+| `intercept-required prepare\|on <user>...` | Site-wide, optional: refuse the site file if a listener of these users reaches Anthropic without an `intercept` line at that level or above. See [Interception](#interception). |
 
 Rules that matter most (full list in [docs/site-file.md](docs/site-file.md)):
 
@@ -202,7 +203,7 @@ Rules that matter most (full list in [docs/site-file.md](docs/site-file.md)):
 - **Name listeners after their user** (`alice-infra`, `agent-infra`) so the name in a box's
   config says whose it is.
 - **Strict syntax.** Lowercase names, explicit ports, no wildcards, URLs or Windows line
-  endings, and no IPv6 destinations. `admin`, `client`, `http`, `intercept`, `internal-name`, `internal-net`, `log-journal` and `anthropic` are reserved as
+  endings, and no IPv6 destinations. `admin`, `client`, `http`, `intercept`, `intercept-required`, `internal-name`, `internal-net`, `log-journal` and `anthropic` are reserved as
   listener names, and `web` is a destination. A bad line stops the apply with its line number.
 
 ### Interception
@@ -232,6 +233,12 @@ intercept agent-web anthropic prepare
   fetch, MCP servers, documents by URL, the web domain check), and bodies that can't be read
   (default `enforce`: refused with 400 `invalid_request_error`, never sent on). Remote
   Control's event upload is exempt from the reach-out rules. Any error in the check refuses.
+- **Make it fail closed for the users you want inspected:** `intercept-required on agent agent-web`
+  (one line, every user on it). Apply then refuses the site file if any listener of theirs that
+  reaches Anthropic has no `intercept` line, or one below the level (`prepare` accepts prepare
+  or on, for the rollout; `on` refuses a listener left in prepare), and if a named user has no
+  listener at all. A new listener, or one a user's boxes use that the site forgot, is caught
+  at `--check`, not found later on the plain tunnel. Without the line nothing changes.
 - **The endpoint list comes from lab runs** of a real session (turns, compaction, Remote Control
   from a phone, login and logout). A new Claude Code version can add endpoints: leave `paths`
   on `log` until the log shows what a week of real use needs, then `enforce`. The account's

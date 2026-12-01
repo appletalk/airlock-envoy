@@ -142,6 +142,7 @@ declare -A HDESTS=() HTTP_RULES=() HTTP_CRED=() HTTP_PORT=() HTTP_HOST=() HTTP_P
 declare -A HTTP_ENDPOINTS=() HTTP_TOOLS=() HTTP_DTOOLS=()
 declare -A CLIENT=() CLIENT_AT=() CLIENT_UID=()
 declare -A INTERCEPT=() IC_PATHS=() IC_CONTENT=() IC_AT=()   # intercept lines, per listener
+IC_REQ_LEVEL='' IC_REQ_USERS=() IC_REQ_AT=''   # intercept-required: the users whose listeners must intercept
 LISTENERS=() ALL=() INTERNAL_NAMES=() INTERNAL_NETS=() HTTP_HOSTS=() LOG_JOURNAL=off
 SOCKETS=()   # the listeners with a client, in file order: each gets a box socket
 PRESETS="any forgejo git git-read github-api github-issues kubernetes-read mcp victoria-logs victoria-metrics"
@@ -213,7 +214,7 @@ parse() {  # parse <source label>, text on stdin
       while [[ "$chk" =~ (^|[[:blank:]])(projects|repos|repos-read|protect|endpoints|tools|deny-tools|socket)[[:blank:]]+[^[:blank:]]+ ]]; do chk=${chk/"${BASH_REMATCH[0]}"/ }; done
     fi
     # User names may have an underscore; the client line checks its words itself.
-    [[ ! "$line" =~ ^[[:blank:]]*client[[:blank:]] ]] || chk=${chk//_/}
+    [[ ! "$line" =~ ^[[:blank:]]*(client|intercept-required)[[:blank:]] ]] || chk=${chk//_/}
     [[ "$chk" =~ ^[a-z0-9.:@/[:blank:]-]*$ ]] || charset_ok=0
     # A slash only in http:// destinations and in internal-net CIDRs.
     if [[ "${chk//http:\/\//}" == */* ]] && ! [[ "$line" =~ ^[[:blank:]]*internal-net[[:blank:]] ]]; then charset_ok=0; fi
@@ -240,6 +241,16 @@ parse() {  # parse <source label>, text on stdin
         LOG_JOURNAL=${words[1]}; continue ;;
       http) parse_http "$src:$n" "${words[@]:1}"; continue ;;
       intercept) parse_intercept "$src:$n" "${words[@]:1}"; continue ;;
+      intercept-required)
+        [ -z "$IC_REQ_AT" ] || die "$src:$n: intercept-required given twice (first at $IC_REQ_AT): list every user on one line"
+        [ "${#words[@]}" -ge 3 ] && [[ "${words[1]}" =~ ^(prepare|on)$ ]] \
+          || die "$src:$n: want: intercept-required prepare|on <user>..."
+        IC_REQ_LEVEL=${words[1]} IC_REQ_AT="$src:$n"
+        for w in "${words[@]:2}"; do
+          [[ "$w" =~ ^[a-z_][a-z0-9_.-]{0,31}$ ]] || die "$src:$n: bad user name '$w'"
+          add_unique IC_REQ_USERS "$w"
+        done
+        continue ;;
       client)
         [ "${#words[@]}" = 3 ] || die "$src:$n: want: client <listener> <user>"
         [[ "${words[1]}" =~ ^[a-z][a-z0-9-]{0,31}$ ]] || die "$src:$n: bad listener name '${words[1]}'"
@@ -787,6 +798,30 @@ check_intercept() {
   done
 }
 check_intercept
+# intercept-required <level> <user>...: every listener of those users that reaches Anthropic
+# (either built-in host) intercepts, at that level or above (prepare: prepare or on; on: on).
+# Fail closed for a site that wants its agents inspected: a new listener, or one an agent's
+# boxes use that the site forgot, is refused here rather than left on the plain tunnel. A
+# named user with no listener at all is refused too (a typo would otherwise check nothing).
+check_intercept_required() {
+  local u l d found reach
+  [ -n "$IC_REQ_AT" ] || return 0
+  for u in "${IC_REQ_USERS[@]}"; do
+    found=0
+    for l in "${LISTENERS[@]}"; do
+      [ "${CLIENT[$l]:-}" = "$u" ] || continue
+      found=1 reach=0
+      for d in ${BUILTIN#anthropic }; do [[ " ${DESTS[$l]} " != *" $d "* ]] || reach=1; done
+      [ "$reach" = 1 ] || continue
+      [ -n "${INTERCEPT[$l]:-}" ] \
+        || die "$IC_REQ_AT: $u's listener $l reaches Anthropic without an intercept line (intercept $l anthropic $IC_REQ_LEVEL)"
+      [ "$IC_REQ_LEVEL" != on ] || [ "${INTERCEPT[$l]}" = on ] \
+        || die "$IC_REQ_AT: $u's listener $l intercepts at prepare, and intercept-required asks for on (${IC_AT[$l]})"
+    done
+    [ "$found" = 1 ] || die "$IC_REQ_AT: intercept-required names $u, who has no listener (client line) in this file"
+  done
+}
+check_intercept_required
 in_sockets() { [ -n "${CLIENT[$1]:-}" ]; }
 # The destinations some socket reaches: only those get an internal listener and an upstream.
 USED=()
@@ -878,6 +913,7 @@ listing() {
     [ -z "${INTERCEPT[$l]:-}" ] || printf '%s intercept anthropic %s paths %s content %s\n' "$l" "${INTERCEPT[$l]}" "${IC_PATHS[$l]}" "${IC_CONTENT[$l]}"
   done
   [ "$LOG_JOURNAL" = off ] || echo "log-journal on"
+  [ -z "$IC_REQ_AT" ] || echo "intercept-required $IC_REQ_LEVEL ${IC_REQ_USERS[*]}"
   if any_web; then
     for d in "${INTERNAL_NAMES[@]}"; do printf 'internal-name %s\n' "$d"; done
     for d in "${INTERNAL_NETS[@]}"; do printf 'internal-net %s\n' "$d"; done

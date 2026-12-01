@@ -1226,6 +1226,17 @@ refuses "intercept on: an http line to Anthropic" "can't also reach http://conso
 refuses "intercept on: an http socket named claude.ai" "can't also reach http://claude.ai" "http claude.ai rules any socket /run/x.sock\na @anthropic http://claude.ai\nclient a t\nintercept a anthropic on\n"
 lists "intercept in --list (the change apply shows and asks about)" 'a api.anthropic.com:443\na platform.claude.com:443\na client t\na intercept anthropic on paths log content off' 'a @anthropic\nclient a t\nintercept a anthropic on content off\n'
 refuses "intercept: built-in listener"    "listener anthropic has no client"   "${I}intercept anthropic anthropic on\n"
+# intercept-required: fail closed for the users a site wants inspected.
+R='a @anthropic\nclient a t\nb @anthropic example.com:443\nclient b t\nc example.com:443\nclient c t\nd @anthropic\nclient d u\n'
+refuses "intercept-required: a listener of t left on the tunnel" "t's listener b reaches Anthropic without an intercept line" "${R}intercept a anthropic on\nintercept-required prepare t\n"
+refuses "intercept-required on: a listener of t in prepare" "t's listener b intercepts at prepare, and intercept-required asks for on" "${R}intercept a anthropic on\nintercept b anthropic prepare\nintercept-required on t\n"
+refuses "intercept-required: a user with no listener (a typo)" "names x, who has no listener" "${R}intercept a anthropic on\nintercept b anthropic on\nintercept-required on t x\n"
+refuses "intercept-required: no level" "want: intercept-required prepare|on" "${R}intercept-required t\n"
+refuses "intercept-required: no user" "want: intercept-required prepare|on" "${R}intercept-required on\n"
+refuses "intercept-required: twice" "intercept-required given twice" "${R}intercept a anthropic on\nintercept b anthropic on\nintercept-required on t\nintercept-required on u\n"
+refuses "intercept-required: a listener reaching one Anthropic host only" "t's listener e reaches Anthropic without an intercept line" "${R}intercept a anthropic on\nintercept b anthropic on\ne api.anthropic.com:443\nclient e t\nintercept-required prepare t\n"
+lists "intercept-required: t all intercepting (c reaches no Anthropic host), u not named: accepted, and in --list" 'a api.anthropic.com:443\na platform.claude.com:443\na client t\na intercept anthropic prepare paths log content enforce\nb api.anthropic.com:443\nb platform.claude.com:443\nb example.com:443\nb client t\nb intercept anthropic on paths log content enforce\nc example.com:443\nc client t\nd api.anthropic.com:443\nd platform.claude.com:443\nd client u\nintercept-required prepare t' "${R}intercept a anthropic prepare\nintercept b anthropic on\nintercept-required prepare t\n"
+lists "intercept-required: a user name with an underscore" 'a api.anthropic.com:443\na platform.claude.com:443\na client t_1\na intercept anthropic on paths log content enforce\nintercept-required on t_1' 'a @anthropic\nclient a t_1\nintercept a anthropic on\nintercept-required on t_1\n'
 
 # prepare changes nothing in Envoy's config (it only publishes the CA); on, only that listener's.
 base='a @anthropic metrics.example.net:443\nb @anthropic\nclient a t\nclient b u\n'
