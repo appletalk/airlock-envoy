@@ -192,11 +192,18 @@ function M.verdict_for_type(v, parent)
   return nil
 end
 
--- ctx: why (the first rule tripped) and what (the type or key that tripped it), types and count
--- (the top-level tools, for the log), n (values walked, capped). tools_entry: this value is an
--- entry of the top-level tools list. parent: the key this value sits under (lower case).
+-- ctx: why (the first rule tripped) and what (the type or key that tripped it), trips (every
+-- rule tripped, once each, in order, with its first what: an allowed rule must not hide a later
+-- one), types and count (the top-level tools, for the log), n (values walked, capped).
+-- tools_entry: this value is an entry of the top-level tools list. parent: the key this value
+-- sits under (lower case).
 local function trip(ctx, why, what)
-  if why and not ctx.why then ctx.why, ctx.what = why, what end
+  if not why then return end
+  if not ctx.why then ctx.why, ctx.what = why, what end
+  if not ctx.seen[why] then
+    ctx.seen[why] = true
+    ctx.trips[#ctx.trips + 1] = { why, what }
+  end
 end
 
 -- A key, decoded if short enough to matter (else "": it matches nothing), and the index after it.
@@ -290,7 +297,7 @@ end
 -- The body's facts: why/what (a reach-out rule), types, count. Errors if it isn't one JSON
 -- object (or is too deep, or has too many values).
 function M.check_body(s)
-  local ctx = { types = {}, count = 0, n = 0 }
+  local ctx = { types = {}, count = 0, n = 0, trips = {}, seen = {} }
   escaped_left = M.MAX_ESCAPED
   -- Not an object: refused before any copy is made.
   local i = ws(s, 1)
@@ -419,15 +426,18 @@ local function check_request(h)
   if body:length() > 1048576 then collectgarbage("collect") end
   if not okp then r = rule("unreadable-body"); if r then out.refuse = r end return out end
   if ctx.why and find(bare, "^/v1/code/sessions/[%w_%-]+/worker/events$") then
-    out.exempt = "remote-control-events:" .. ctx.why
-    ctx.why = nil
+    local names = {}
+    for _, t in ipairs(ctx.trips) do names[#names + 1] = t[1] end
+    out.exempt = "remote-control-events:" .. table.concat(names, ",")
+    ctx.why, ctx.trips = nil, {}
   end
   local shown = {}
   for k, ty in ipairs(ctx.types) do if k <= 32 then shown[#shown + 1] = M.plain(lower(ty)) end end
   out.tool_count, out.typed_tools = ctx.count, table.concat(shown, ",")
   out.model, out.stream = ctx.model, ctx.stream
-  if ctx.why then
-    r = rule(ctx.why, M.plain(lower(ctx.what or ""))); if r then out.refuse = r end
+  -- Every rule the body tripped, in order: the first that refuses refuses; the others warn.
+  for _, t in ipairs(ctx.trips) do
+    r = rule(t[1], M.plain(lower(t[2] or ""))); if r then out.refuse = r return out end
   end
   return out
 end

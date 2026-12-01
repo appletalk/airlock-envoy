@@ -179,6 +179,9 @@ code=$(post "$PXW" /v1/messages '{"model":"m","tools":[{"type":"web_search_20250
 [ "$code" = 200 ] && [ "$(upcount)" != "$before" ] && ok "listener w (allow server-web-tool): a web tool passes upstream" || fail "w allow web tool: $code"
 code=$(post "$PXW" /v1/messages '{"model":"m","mcp_servers":[{"type":"url","url":"https://x.example","name":"x"}],"messages":[]}')
 [ "$code" = 400 ] && ok "listener w (allow server-web-tool): an MCP server still refused" || fail "w mcp: $code"
+before=$(upcount)
+code=$(post "$PXW" /v1/messages '{"model":"m","tools":[{"type":"web_search_20250305","name":"w"}],"mcp_servers":[{"type":"url","url":"https://x.example","name":"x"}],"messages":[]}')
+[ "$code" = 400 ] && [ "$(upcount)" = "$before" ] && ok "listener w (allow server-web-tool): an allowed web tool first doesn't hide an MCP server after it" || fail "w web tool then mcp: $code"
 # 8. Listener p: no interception; the tunnel ends at the real host's certificate, not ours.
 code=$(curl -s --http1.1 --max-time 20 -x "http://127.0.0.1:$PXP" --cacert "$CA" -o /dev/null -w '%{http_code}' https://api.anthropic.com/v1/models); rc=$?
 code2=$(curl -s --http1.1 --max-time 20 -x "http://127.0.0.1:$PXP" --cacert "$work/up-ca.pem" -o /dev/null -w '%{http_code}' https://api.anthropic.com/v1/models)

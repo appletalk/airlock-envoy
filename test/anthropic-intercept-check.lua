@@ -237,6 +237,17 @@ ok(r == nil and dm["airlock.intercept:would_refuse"] == "server-web-tool", "cont
 r, dm = handle({ body = web, paths = "log", content = "enforce", allow = "server-web-tool,domain-check" })
 ok(r == nil and dm["airlock.intercept:would_refuse"] == "server-web-tool", "allow server-web-tool: passes, would_refuse says so")
 local mcpb = '{"model":"m","mcp_servers":[{"type":"url","url":"https://x.example","name":"x"}],"messages":[]}'
+-- an allowed rule hides nothing after it (or before it): every rule tripped is decided
+local both1 = '{"model":"m","tools":[{"type":"web_search_20250305","name":"w"}],"mcp_servers":[{"type":"url","url":"https://x.example","name":"x"}],"messages":[]}'
+local both2 = '{"model":"m","mcp_servers":[{"type":"url","url":"https://x.example","name":"x"}],"tools":[{"type":"web_search_20250305","name":"w"}],"messages":[]}'
+local both3 = '{"model":"m","tools":[{"type":"web_fetch_20250910","name":"f"}],"messages":[{"role":"user","content":[{"type":"document","source":{"type":"url","url":"https://x.example/a.pdf"}}]}]}'
+for i, b in ipairs({ both1, both2, both3 }) do
+  local rr, dd = handle({ body = b, paths = "log", content = "enforce", allow = "server-web-tool,domain-check" })
+  ok(rr and rr.status == "400" and (dd["airlock.intercept:refused"] == "mcp" or dd["airlock.intercept:refused"] == "url-source"),
+     "allow server-web-tool: a forbidden rule in the same body still refuses (case " .. i .. ")")
+end
+local rr, dd = handle({ body = both1, paths = "log", content = "log" })
+ok(rr == nil and dd["airlock.intercept:would_refuse"] == "server-web-tool,mcp", "content log: every rule tripped is named")
 r, dm = handle({ body = mcpb, paths = "log", content = "enforce", allow = "server-web-tool,domain-check" })
 ok(r and r.status == "400" and dm["airlock.intercept:refused"] == "mcp", "allow server-web-tool: an MCP server still refused")
 r, dm = handle({ body = web, paths = "log", content = "off" })

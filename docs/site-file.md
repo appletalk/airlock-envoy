@@ -102,7 +102,7 @@ own directory: [audit-log.md](audit-log.md#the-journal-copy).
 
 ## `intercept`
 
-`intercept <listener> anthropic prepare|on [paths off|log|enforce] [content off|log|enforce]`
+`intercept <listener> anthropic prepare|on [paths off|log|enforce] [content off|log|enforce] [allow <rule>,...]`
 decrypts that listener's tunnels to the built-in `anthropic` hosts and checks every request
 (certificates from `airlock-envoy-ca`). `prepare` only publishes the CA beside the listener's
 socket; `on` intercepts. The levers, the order for turning it on and off, the bounds and what
