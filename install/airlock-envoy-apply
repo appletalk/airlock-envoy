@@ -141,8 +141,11 @@ declare -A DESTS=() INCLUDED_BY=() IN_ALL=() BUILT=() WEB=()
 declare -A HDESTS=() HTTP_RULES=() HTTP_CRED=() HTTP_PORT=() HTTP_HOST=() HTTP_PROJECTS=() HTTP_CA=() HTTP_REPOS=() HTTP_RREPOS=() HTTP_PROTECT=() HTTP_SOCK=()
 declare -A HTTP_ENDPOINTS=() HTTP_TOOLS=() HTTP_DTOOLS=()
 declare -A CLIENT=() CLIENT_AT=() CLIENT_UID=()
-declare -A INTERCEPT=() IC_PATHS=() IC_CONTENT=() IC_AT=()   # intercept lines, per listener
+declare -A INTERCEPT=() IC_PATHS=() IC_CONTENT=() IC_AT=() IC_ALLOW=()   # intercept lines, per listener
 IC_REQ_LEVEL='' IC_REQ_USERS=() IC_REQ_AT=''   # intercept-required: the users whose listeners must intercept
+# The content rules an intercept line's allow may name: what the API would reach for the box.
+# Never the body rules (a body that can't be read can't be checked) or check-error.
+ICEPT_ALLOWABLE="server-web-tool mcp url-source agent-toolset remote-resource sandbox-egress domain-check"
 LISTENERS=() ALL=() INTERNAL_NAMES=() INTERNAL_NETS=() HTTP_HOSTS=() LOG_JOURNAL=off
 SOCKETS=()   # the listeners with a client, in file order: each gets a box socket
 PRESETS="any forgejo git git-read github-api github-issues kubernetes-read mcp victoria-logs victoria-metrics"
@@ -213,6 +216,8 @@ parse() {  # parse <source label>, text on stdin
     if [[ "$line" =~ ^[[:blank:]]*http[[:blank:]] ]]; then
       while [[ "$chk" =~ (^|[[:blank:]])(projects|repos|repos-read|protect|endpoints|tools|deny-tools|socket)[[:blank:]]+[^[:blank:]]+ ]]; do chk=${chk/"${BASH_REMATCH[0]}"/ }; done
     fi
+    # An intercept line's allow list is comma-separated; parse_intercept checks it.
+    [[ ! "$line" =~ ^[[:blank:]]*intercept[[:blank:]] ]] || chk=${chk//,/ }
     # User names may have an underscore; the client line checks its words itself.
     [[ ! "$line" =~ ^[[:blank:]]*(client|intercept-required)[[:blank:]] ]] || chk=${chk//_/}
     [[ "$chk" =~ ^[a-z0-9.:@/[:blank:]-]*$ ]] || charset_ok=0
@@ -331,6 +336,7 @@ parse() {  # parse <source label>, text on stdin
 # the box's TLS, reads and checks each request, and makes its own verified TLS connection
 # upstream. No line: the plain tunnel, as before. Turning it on: prepare, restart that user's
 # boxes (they trust the CA from their start), then on; off is the reverse.
+# allow <rule>[,...] (with content enforce): those content rules log instead of refusing.
 # Two families of rules, each off, log (a request a rule would refuse passes, its log line says
 # which rule) or enforce (refused with 400, logged): paths, the endpoints Claude Code uses
 # (default log), and content, what the API would fetch or reach on the box's behalf (server-side
@@ -339,7 +345,7 @@ parse() {  # parse <source label>, text on stdin
 # can't be checked.
 parse_intercept() {  # parse_intercept <where> <words...>
   local where=$1 l w v; shift
-  [ $# -ge 3 ] || die "$where: want: intercept <listener> anthropic prepare|on [paths off|log|enforce] [content off|log|enforce]"
+  [ $# -ge 3 ] || die "$where: want: intercept <listener> anthropic prepare|on [paths off|log|enforce] [content off|log|enforce] [allow <rule>,...]"
   l=$1
   [[ "$l" =~ ^[a-z][a-z0-9-]{0,31}$ ]] || die "$where: bad listener name '$l'"
   [ "$2" = anthropic ] || die "$where: only the built-in anthropic hosts can be intercepted (intercept $l anthropic ...)"
@@ -350,13 +356,26 @@ parse_intercept() {  # parse_intercept <where> <words...>
   local -A given=()
   while [ $# -gt 0 ]; do
     w=$1 v=${2:-}
-    [[ "$w" =~ ^(paths|content)$ ]] || die "$where: unknown word '$w' (paths or content)"
+    [[ "$w" =~ ^(paths|content|allow)$ ]] || die "$where: unknown word '$w' (paths, content or allow)"
     [ -z "${given[$w]:-}" ] || die "$where: $w given twice"
-    [[ "$v" =~ ^(off|log|enforce)$ ]] || die "$where: $w wants off, log or enforce"
     given[$w]=1
-    if [ "$w" = paths ]; then IC_PATHS[$l]=$v; else IC_CONTENT[$l]=$v; fi
+    if [ "$w" = allow ]; then
+      # allow <rule>[,<rule>...]: these content rules log (would_refuse) instead of refusing on
+      # this listener, the rest of content as set: a web agent's own research tools, say.
+      [[ "$v" =~ ^[a-z-]+(,[a-z-]+)*$ ]] || die "$where: allow wants content rules, comma-separated (one of: $ICEPT_ALLOWABLE)"
+      local r
+      for r in ${v//,/ }; do
+        [[ " $ICEPT_ALLOWABLE " == *" $r "* ]] || die "$where: allow: '$r' is not a content rule it can name (one of: $ICEPT_ALLOWABLE)"
+      done
+      IC_ALLOW[$l]=$v
+    else
+      [[ "$v" =~ ^(off|log|enforce)$ ]] || die "$where: $w wants off, log or enforce"
+      if [ "$w" = paths ]; then IC_PATHS[$l]=$v; else IC_CONTENT[$l]=$v; fi
+    fi
     shift 2
   done
+  [ -z "${IC_ALLOW[$l]:-}" ] || [ "${IC_CONTENT[$l]}" = enforce ] \
+    || die "$where: allow only narrows content enforce (content ${IC_CONTENT[$l]} already lets every rule through)"
 }
 
 # http <host>[:port][@variant] rules <preset> [credential <name>] [ca <name>] [socket <path>] [projects <id>[,<id>...]]
@@ -928,7 +947,7 @@ listing() {
     [ -z "${WEB[$l]:-}" ] || printf '%s web\n' "$l"
     [ -z "${CLIENT[$l]:-}" ] || printf '%s client %s\n' "$l" "${CLIENT[$l]}"
     # The interception state too: a change to it is a change apply shows and asks about.
-    [ -z "${INTERCEPT[$l]:-}" ] || printf '%s intercept anthropic %s paths %s content %s\n' "$l" "${INTERCEPT[$l]}" "${IC_PATHS[$l]}" "${IC_CONTENT[$l]}"
+    [ -z "${INTERCEPT[$l]:-}" ] || printf '%s intercept anthropic %s paths %s content %s%s\n' "$l" "${INTERCEPT[$l]}" "${IC_PATHS[$l]}" "${IC_CONTENT[$l]}" "${IC_ALLOW[$l]:+ allow ${IC_ALLOW[$l]}}"
   done
   [ "$LOG_JOURNAL" = off ] || echo "log-journal on"
   [ -z "$IC_REQ_AT" ] || echo "intercept-required $IC_REQ_LEVEL ${IC_REQ_USERS[*]}"
@@ -2090,7 +2109,7 @@ icept_listeners() {
       id="icept-$l-$h"
       paths=${IC_PATHS[$l]} content=${IC_CONTENT[$l]} usage=no
       if [ "$h" = platform.claude.com ]; then content=off; else usage=yes; fi   # the OAuth exchange: its body is never read
-      route_meta="metadata: { filter_metadata: { anthropic-intercept: { host: \"$h\", paths: \"$paths\", content: \"$content\", usage: \"$usage\" } } }"
+      route_meta="metadata: { filter_metadata: { anthropic-intercept: { host: \"$h\", paths: \"$paths\", content: \"$content\", ${IC_ALLOW[$l]:+allow: \"${IC_ALLOW[$l]}\", }usage: \"$usage\" } } }"
       cat <<EOF
   - name: "$id"
     internal_listener: {}

@@ -201,6 +201,12 @@ ok(T.decide("mcp", { paths = "enforce", content = "log" }) == "warn", "content l
 ok(T.decide("check-error", { paths = "off", content = "off" }) == "refuse", "a check error refuses whatever the modes")
 ok(T.decide("no-such-rule", { paths = "off", content = "off" }) == "refuse", "an unknown rule name refuses")
 ok(T.refusal_body("mcp"):find('"type":"invalid_request_error"', 1, true) ~= nil, "a refusal is invalid_request_error")
+local aw = { ["server-web-tool"] = true, ["domain-check"] = true, ["unreadable-body"] = true, ["unknown-path"] = true }
+ok(T.decide("server-web-tool", { paths = "log", content = "enforce", allow = aw }) == "warn", "allow: a named reach-out rule warns under content enforce")
+ok(T.decide("mcp", { paths = "log", content = "enforce", allow = aw }) == "refuse", "allow: a rule not named still refuses")
+ok(T.decide("unreadable-body", { paths = "log", content = "enforce", allow = aw }) == "refuse", "allow: a body rule can't be allowed")
+ok(T.decide("unknown-path", { paths = "enforce", content = "enforce", allow = aw }) == "refuse", "allow: a paths rule can't be allowed")
+ok(T.decide("check-error", { paths = "off", content = "enforce", allow = { ["check-error"] = true } }) == "refuse", "allow: a check error still refuses")
 
 -- ---- the filter, with a fake handle ------------------------------------------------------------
 local function handle(o)
@@ -209,7 +215,7 @@ local function handle(o)
   local hdr = { [":method"] = o.method or "POST", [":path"] = o.path or "/v1/messages", ["content-encoding"] = o.enc }
   function h:headers() return { get = function(_, k) return hdr[k] end } end
   function h:metadata()
-    local m = { host = o.host or A, paths = o.paths, content = o.content, usage = "yes" }
+    local m = { host = o.host or A, paths = o.paths, content = o.content, allow = o.allow, usage = "yes" }
     return { get = function(_, k) return m[k] end }
   end
   function h:body()
@@ -228,6 +234,11 @@ ok(r and r.status == "400" and r.marker == "refused" and dm["airlock.intercept:r
    and dm["airlock.intercept:refused_type"] == "web_search_20250305", "content enforce: a web tool refused with 400, the rule and type logged")
 r, dm = handle({ body = web, paths = "log", content = "log" })
 ok(r == nil and dm["airlock.intercept:would_refuse"] == "server-web-tool", "content log: passes, would_refuse says why")
+r, dm = handle({ body = web, paths = "log", content = "enforce", allow = "server-web-tool,domain-check" })
+ok(r == nil and dm["airlock.intercept:would_refuse"] == "server-web-tool", "allow server-web-tool: passes, would_refuse says so")
+local mcpb = '{"model":"m","mcp_servers":[{"type":"url","url":"https://x.example","name":"x"}],"messages":[]}'
+r, dm = handle({ body = mcpb, paths = "log", content = "enforce", allow = "server-web-tool,domain-check" })
+ok(r and r.status == "400" and dm["airlock.intercept:refused"] == "mcp", "allow server-web-tool: an MCP server still refused")
 r, dm = handle({ body = web, paths = "log", content = "off" })
 ok(r == nil and dm["airlock.intercept:would_refuse"] == nil, "content off: passes, nothing said")
 r, dm = handle({ path = "/v1/agents", body = '{"model":"m"}', paths = "log", content = "enforce" })

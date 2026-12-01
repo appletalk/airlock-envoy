@@ -318,6 +318,11 @@ M.FAMILY = {
   ["body-on-read"] = "content", ["too-large"] = "content",
   ["check-error"] = "always",
 }
+-- What an allow may name (apply checks it too): the reach-out rules, never the body rules.
+M.ALLOWABLE = {
+  ["server-web-tool"] = true, ["mcp"] = true, ["url-source"] = true, ["agent-toolset"] = true,
+  ["remote-resource"] = true, ["sandbox-egress"] = true, ["domain-check"] = true,
+}
 M.MSG = {
   ["unknown-path"] = "this endpoint is not on the list for this host",
   ["server-web-tool"] = "server-side web tools are refused here",
@@ -335,10 +340,14 @@ M.MSG = {
 }
 
 -- What to do about a rule tripped, given the route's modes: "refuse", "warn" or nil.
+-- modes.allow: a set of content rules this listener lets through as warnings (its own tools).
 function M.decide(why, modes)
   local fam = M.FAMILY[why]
   if fam == "always" or fam == nil then return "refuse" end
   local mode = modes[fam] or "enforce"
+  if mode == "enforce" and fam == "content" and modes.allow and modes.allow[why] and M.ALLOWABLE[why] then
+    return "warn"
+  end
   if mode == "enforce" then return "refuse" end
   if mode == "log" then return "warn" end
   return nil
@@ -359,6 +368,11 @@ local function check_request(h)
   local meta = h:metadata()
   local host = meta:get("host") or ""
   local modes = { paths = meta:get("paths") or "enforce", content = meta:get("content") or "enforce" }
+  local allow = meta:get("allow") or ""
+  if allow ~= "" then
+    modes.allow = {}
+    for r in string.gmatch(allow, "[^,]+") do modes.allow[r] = true end
+  end
   local method = headers:get(":method") or ""
   local path = headers:get(":path") or ""
   local enc = lower(headers:get("content-encoding") or "")

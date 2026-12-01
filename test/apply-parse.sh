@@ -1225,6 +1225,15 @@ lists "intercept prepare: other Anthropic names still allowed" 'a api.anthropic.
 refuses "intercept on: an http line to Anthropic" "can't also reach http://console.anthropic.com" "http console.anthropic.com rules any\na @anthropic http://console.anthropic.com\nclient a t\nintercept a anthropic on\n"
 refuses "intercept on: an http socket named claude.ai" "can't also reach http://claude.ai" "http claude.ai rules any socket /run/x.sock\na @anthropic http://claude.ai\nclient a t\nintercept a anthropic on\n"
 lists "intercept in --list (the change apply shows and asks about)" 'a api.anthropic.com:443\na platform.claude.com:443\na client t\na intercept anthropic on paths log content off' 'a @anthropic\nclient a t\nintercept a anthropic on content off\n'
+refuses "intercept allow: a body rule"       "'unreadable-body' is not a content rule it can name" "${I}intercept a anthropic on allow unreadable-body\n"
+refuses "intercept allow: a paths rule"      "'unknown-path' is not a content rule it can name" "${I}intercept a anthropic on allow unknown-path\n"
+refuses "intercept allow: with content log"  "allow only narrows content enforce" "${I}intercept a anthropic on content log allow server-web-tool\n"
+refuses "intercept allow: bad list"          "allow wants content rules" "${I}intercept a anthropic on allow server-web-tool,,mcp\n"
+refuses "intercept allow: twice"             "allow given twice" "${I}intercept a anthropic on allow mcp allow url-source\n"
+printf '%b' "${I}intercept a anthropic on allow server-web-tool,domain-check\n" > "$work/site-allow"
+grep -q 'anthropic-intercept: { host: "api.anthropic.com", paths: "log", content: "enforce", allow: "server-web-tool,domain-check", usage: "yes" }' <<< "$("$apply" --render "$work/site-allow")" \
+  && echo "ok   intercept allow: in the route's metadata for the check" || { echo "FAIL intercept allow render"; fails=$((fails+1)); }
+lists "intercept allow in --list" 'a api.anthropic.com:443\na platform.claude.com:443\na client t\na intercept anthropic on paths log content enforce allow server-web-tool,domain-check' 'a @anthropic\nclient a t\nintercept a anthropic on allow server-web-tool,domain-check\n'
 refuses "intercept: built-in listener"    "listener anthropic has no client"   "${I}intercept anthropic anthropic on\n"
 # intercept-required: fail closed for the users a site wants inspected.
 R='a @anthropic\nclient a t\nb @anthropic example.com:443\nclient b t\nc example.com:443\nclient c t\nd @anthropic\nclient d u\n'

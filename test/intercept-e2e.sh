@@ -61,7 +61,7 @@ client e t
 client p t
 intercept a anthropic on
 intercept e anthropic on paths enforce content log
-intercept w anthropic on
+intercept w anthropic on allow server-web-tool,domain-check
 EOF
 "$repo/install/airlock-envoy-apply" --render site > rendered.yaml || { echo "FAIL render"; exit 1; }
 sed -e "s#/run/airlock-envoy-internal/#$work/#" -e "s#/etc/airlock-envoy/intercept#$work/intercept#g" \
@@ -172,6 +172,13 @@ code=$(cx "$PXE" -o /dev/null -w '%{http_code}' -H "authorization: $TOKEN" https
 before=$(upcount)
 code=$(post "$PXE" /v1/messages '{"model":"m","tools":[{"type":"web_search_20250305","name":"w"}],"messages":[]}')
 [ "$code" = 200 ] && [ "$(upcount)" != "$before" ] && ok "listener e (content log): a web tool passes upstream" || fail "e content log: $code"
+# 7b. Listener w: content enforce with allow server-web-tool,domain-check (a web agent's own
+# research tools): a web tool passes upstream, an MCP server is still refused.
+before=$(upcount)
+code=$(post "$PXW" /v1/messages '{"model":"m","tools":[{"type":"web_search_20250305","name":"w"}],"messages":[]}')
+[ "$code" = 200 ] && [ "$(upcount)" != "$before" ] && ok "listener w (allow server-web-tool): a web tool passes upstream" || fail "w allow web tool: $code"
+code=$(post "$PXW" /v1/messages '{"model":"m","mcp_servers":[{"type":"url","url":"https://x.example","name":"x"}],"messages":[]}')
+[ "$code" = 400 ] && ok "listener w (allow server-web-tool): an MCP server still refused" || fail "w mcp: $code"
 # 8. Listener p: no interception; the tunnel ends at the real host's certificate, not ours.
 code=$(curl -s --http1.1 --max-time 20 -x "http://127.0.0.1:$PXP" --cacert "$CA" -o /dev/null -w '%{http_code}' https://api.anthropic.com/v1/models); rc=$?
 code2=$(curl -s --http1.1 --max-time 20 -x "http://127.0.0.1:$PXP" --cacert "$work/up-ca.pem" -o /dev/null -w '%{http_code}' https://api.anthropic.com/v1/models)

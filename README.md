@@ -184,7 +184,7 @@ That gives alice a socket at `/run/airlock-envoy/alice/infra.sock`. A fuller exa
 | `internal-net <CIDR>...` | Site-wide: IPv4 or IPv6 ranges `web` refuses, beyond the built-ins. |
 | `http <host> rules <preset> ...` | Site-wide: defines a plain-HTTP destination. |
 | `log-journal on\|off` | Site-wide: every access log line also goes to the journal (default off). See [docs/audit-log.md](docs/audit-log.md#the-journal-copy). |
-| `intercept <listener> anthropic prepare\|on [paths off\|log\|enforce] [content off\|log\|enforce]` | Decrypt that listener's tunnels to the built-in `anthropic` hosts. See [Interception](#interception). |
+| `intercept <listener> anthropic prepare\|on [paths off\|log\|enforce] [content off\|log\|enforce] [allow <rule>,...]` | Decrypt that listener's tunnels to the built-in `anthropic` hosts. See [Interception](#interception). |
 | `intercept-required prepare\|on <user>...` | Site-wide, optional: refuse the site file if a listener of these users reaches Anthropic without an `intercept` line at that level or above. See [Interception](#interception). |
 
 Rules that matter most (full list in [docs/site-file.md](docs/site-file.md)):
@@ -252,6 +252,11 @@ intercept agent-web anthropic prepare
 - `platform.claude.com` is open for `/v1/oauth/` only, and its bodies (the login exchange) are
   never read. Each tunnel answers for its own host only (421), and WebSocket upgrades are
   refused (an `h2c` upgrade header is dropped; the request goes on as HTTP/1.1, checked).
+- **`allow <rule>,...`** (with `content enforce`) lets the named reach-out rules through as
+  warnings on that listener, the rest of content still refused: a web agent's own research tools,
+  say (`allow server-web-tool,domain-check`), while MCP servers and documents by URL stay refused.
+  It names only `server-web-tool`, `mcp`, `url-source`, `agent-toolset`, `remote-resource`,
+  `sandbox-egress` and `domain-check`; a body that can't be read is refused whatever it says.
 - **A conversation can trip the content rules by itself**: a tool input the model wrote that
   holds `"source":{"type":"url"}` or `"networking":{"type":...}` refuses that request and every
   later turn of the conversation (they repeat it). Rare with Claude Code's own tools; put
