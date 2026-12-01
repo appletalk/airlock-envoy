@@ -522,7 +522,9 @@ if start_envoy "$D"; then
   r="$(node_get api.anthropic.com)"
   [[ "$r" == "ERR UNABLE_TO_VERIFY_LEAF_SIGNATURE" || "$r" == "ERR SELF_SIGNED_CERT_IN_CHAIN" || "$r" == ERR\ * ]] \
     && ok "Node without the CA: refused ($r)" || fail "Node without the CA: $r"
-  curl -fsS --max-time 5 --resolve "api.anthropic.com:$PORT:127.0.0.1" "https://api.anthropic.com:$PORT/" >/dev/null 2>&1 \
+  # --noproxy: straight to the local Envoy (in a box, HTTPS_PROXY would send a CONNECT to the real
+  # proxy, which refuses it: a pass for the wrong reason, and a refusal in its log).
+  curl -fsS --noproxy "*" --max-time 5 --resolve "api.anthropic.com:$PORT:127.0.0.1" "https://api.anthropic.com:$PORT/" >/dev/null 2>&1 \
     && fail "curl with the system trust store accepted the leaf" || ok "curl with the system trust store: refused"
   out="$(ca status 2>&1)"
   [[ "$out" == *"api.anthropic.com"*"serves this leaf"* ]] && [[ "$out" == *"platform.claude.com"*"serves this leaf"* ]] \
