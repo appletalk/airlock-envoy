@@ -246,6 +246,12 @@ for i, b in ipairs({ both1, both2, both3 }) do
   ok(rr and rr.status == "400" and (dd["airlock.intercept:refused"] == "mcp" or dd["airlock.intercept:refused"] == "url-source"),
      "allow server-web-tool: a forbidden rule in the same body still refuses (case " .. i .. ")")
 end
+-- one type value tripping two rules: by its name and by its place (networking)
+for _, nb in ipairs({ '{"model":"m","tools":[{"type":"web_search_20250305","name":"w"}],"environment":{"networking":{"type":"web_search_x"}},"messages":[]}',
+                      '{"model":"m","config":{"networking":{"type":"mcp_unrestricted"}},"messages":[]}' }) do
+  local r2, d2 = handle({ body = nb, paths = "log", content = "enforce", allow = "server-web-tool,mcp,domain-check" })
+  ok(r2 and r2.status == "400" and d2["airlock.intercept:refused"] == "sandbox-egress", "allow: a type tripping a named and a scoped rule still refuses on the scoped one")
+end
 local rr, dd = handle({ body = both1, paths = "log", content = "log" })
 ok(rr == nil and dd["airlock.intercept:would_refuse"] == "server-web-tool,mcp", "content log: every rule tripped is named")
 r, dm = handle({ body = mcpb, paths = "log", content = "enforce", allow = "server-web-tool,domain-check" })

@@ -1,8 +1,8 @@
 -- airlock-envoy: the request check of an intercepted Anthropic tunnel (intercept <listener>
 -- anthropic on). Inlined into the rendered config by airlock-envoy-apply, on each intercepting
 -- listener's internal listeners. The route's metadata says which host this is and what each
--- family of rules does there: off, log (a request a rule would refuse passes; its log line says
--- which rule, in "would_refuse") or enforce (refused with 400 invalid_request_error, never sent
+-- family of rules does there: off, log (a request a rule would refuse passes; its log line names
+-- every rule it tripped, in "would_refuse") or enforce (refused with 400 invalid_request_error, never sent
 -- upstream; its log line says which rule, in "refused", and the type that tripped it).
 --
 -- paths: the endpoints Claude Code uses (PATHS below, per host), method and path without the
@@ -183,13 +183,18 @@ function M.verdict_for_type(v, parent)
   -- web_search and web_fetch tools (dated or not); their results and errors in the conversation
   -- (web_search_tool_result, web_search_result, web_search_result_location, web_fetch_result,
   -- *_error...) are not tools and pass
-  if (find(t, "^web_search") or find(t, "^web_fetch")) and not (whole and (find(t, "_result") or find(t, "_error"))) then return "server-web-tool" end
-  if find(t, "^mcp") then return "mcp" end
-  if find(t, "^agent_toolset") then return "agent-toolset" end
-  if whole and t == "github_repository" then return "remote-resource" end
-  if parent == "source" and whole and t == "url" then return "url-source" end
-  if parent == "networking" and not (whole and t == "limited") then return "sandbox-egress" end
-  return nil
+  -- The rule its place trips (under source or networking), apart from what its name trips: a
+  -- value can trip both, and the second must not hide behind the first (an allowed one).
+  local scoped
+  if parent == "source" and whole and t == "url" then scoped = "url-source" end
+  if parent == "networking" and not (whole and t == "limited") then scoped = "sandbox-egress" end
+  local named
+  if (find(t, "^web_search") or find(t, "^web_fetch")) and not (whole and (find(t, "_result") or find(t, "_error"))) then named = "server-web-tool"
+  elseif find(t, "^mcp") then named = "mcp"
+  elseif find(t, "^agent_toolset") then named = "agent-toolset"
+  elseif whole and t == "github_repository" then named = "remote-resource" end
+  if named then return named, scoped end
+  return scoped
 end
 
 -- ctx: why (the first rule tripped) and what (the type or key that tripped it), trips (every
@@ -254,7 +259,9 @@ walk = function(s, i, depth, ctx, tools_entry, parent)
       if key == "type" and byte(s, i) == 34 then
         local v
         v, i = read_string(s, i)
-        trip(ctx, M.verdict_for_type(v, parent), v)
+        local named, scoped = M.verdict_for_type(v, parent)
+        trip(ctx, named, v)
+        trip(ctx, scoped, v)
         if tools_entry and #ctx.types < 32 then ctx.types[#ctx.types + 1] = v end
       elseif depth == 1 and key == "model" and byte(s, i) == 34 then
         -- The model, for the log (Envoy's json_to_metadata would parse the whole body in memory
