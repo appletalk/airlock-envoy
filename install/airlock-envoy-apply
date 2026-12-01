@@ -809,22 +809,30 @@ icept_domain() {  # icept_domain <host>: under one of Anthropic's domains
   return 1
 }
 check_intercept_required() {
-  local u l d found reach
+  local u l d found why
   [ -n "$IC_REQ_AT" ] || return 0
   for u in "${IC_REQ_USERS[@]}"; do
     found=0
     for l in "${LISTENERS[@]}"; do
       [ "${CLIENT[$l]:-}" = "$u" ] || continue
-      found=1 reach=0
-      for d in ${BUILTIN#anthropic }; do [[ " ${DESTS[$l]} " != *" $d "* ]] || reach=1; done
+      found=1 why=""
+      for d in ${BUILTIN#anthropic }; do [[ " ${DESTS[$l]} " != *" $d "* ]] || why="its hosts"; done
       # Other ways to Anthropic count too: web (it refuses Anthropic's names only on an
       # intercepting listener), and any destination or http line under Anthropic's domains.
-      [ -z "${WEB[$l]:-}" ] || reach=1
-      for d in ${DESTS[$l]}; do icept_domain "${d%:*}" && reach=1; done
-      for d in ${HDESTS[$l]:-}; do icept_domain "${HTTP_HOST[$d]}" && reach=1; done
-      [ "$reach" = 1 ] || continue
-      [ -n "${INTERCEPT[$l]:-}" ] \
-        || die "$IC_REQ_AT: $u's listener $l reaches Anthropic (its hosts, web, or another name under its domains) without an intercept line (intercept $l anthropic $IC_REQ_LEVEL)"
+      # Names only: an address entry in Anthropic's ranges, or an alias, isn't recognised.
+      [ -n "$why" ] || [ -z "${WEB[$l]:-}" ] || why="web"
+      if [ -z "$why" ]; then
+        for d in ${DESTS[$l]}; do icept_domain "${d%:*}" && why="$d"; done
+        for d in ${HDESTS[$l]:-}; do icept_domain "${HTTP_HOST[$d]}" && why="http://${HTTP_HOST[$d]}"; done
+      fi
+      [ -n "$why" ] || continue
+      if [ -z "${INTERCEPT[$l]:-}" ]; then
+        case "$why" in
+          "its hosts") die "$IC_REQ_AT: $u's listener $l reaches Anthropic without an intercept line (intercept $l anthropic $IC_REQ_LEVEL)" ;;
+          web) die "$IC_REQ_AT: $u's listener $l has web, which reaches Anthropic unless the listener intercepts (give it @anthropic and intercept $l anthropic $IC_REQ_LEVEL, or move web to a listener that does)" ;;
+          *) die "$IC_REQ_AT: $u's listener $l reaches Anthropic through $why, around any interception (remove it)" ;;
+        esac
+      fi
       [ "$IC_REQ_LEVEL" != on ] || [ "${INTERCEPT[$l]}" = on ] \
         || die "$IC_REQ_AT: $u's listener $l intercepts at prepare, and intercept-required asks for on (${IC_AT[$l]})"
     done

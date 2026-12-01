@@ -239,7 +239,10 @@ intercept agent-web anthropic prepare
   `intercept` line, or one below the level (`prepare` accepts prepare
   or on, for the rollout; `on` refuses a listener left in prepare), and if a named user has no
   listener at all. A new listener, or one a user's boxes use that the site forgot, is caught
-  at `--check`, not found later on the plain tunnel. Without the line nothing changes.
+  at `--check`, not found later on the plain tunnel. Without the line nothing changes. It
+  matches names: a listener of theirs with `web` must intercept too (so it needs `@anthropic`),
+  and an address entry in Anthropic's ranges or an alias of its hosts isn't recognised (keep
+  those out of the site file; `internal-net` keeps them out of `web`).
 - **The endpoint list comes from lab runs** of a real session (turns, compaction, Remote Control
   from a phone, login and logout). A new Claude Code version can add endpoints: leave `paths`
   on `log` until the log shows what a week of real use needs, then `enforce`. The account's
