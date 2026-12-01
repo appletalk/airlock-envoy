@@ -272,6 +272,9 @@ answer 'mint\n'; out="$(FAIL_RUN=1 bash "$work/ca-ends" rotate 2>&1)"; rc=$?
 DFL=(python3 -I -c 'import os, signal, sys
 for s in (signal.SIGINT, signal.SIGQUIT, signal.SIGPIPE): signal.signal(s, signal.SIG_DFL)
 os.execvp(sys.argv[1], sys.argv[1:])')
+IGN_PIPE=(python3 -I -c 'import os, signal, sys
+signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+os.execvp(sys.argv[1], sys.argv[1:])')
 # reap <pid>: its exit status, or 99 and a KILL after 30 s (a run that ignores a signal mustn't
 # hang the suite)
 reap() {
@@ -337,11 +340,20 @@ for sig in USR1 ALRM PROF IO PWR STKFLT RTMIN RTMIN+3 RTMAX; do
   [ "$rc" != 0 ] && [[ "$out" == *"interrupted at step 2: nothing was installed"* ]] && [ "$(states "$out")" = 1 ] && [ "$(shm_dirs)" = "$before" ] \
     && ok "SIG$sig with the CA key made: interrupted, one state line, no key left" || fail "SIG$sig (rc $rc): $out / $(shm_dirs)"
 done
-answer 'mint\n\nrotate\n'; bash "$work/ca-ends" rotate 2> "$work/pipe.err" | head -c 1 > /dev/null; rc=${PIPESTATUS[0]}
+# stdout a pipe closed early, both ways a run can meet it. PIPE at its default (a terminal's
+# shell): the signal, answered like any other. PIPE ignored when the run began (a systemd service by
+# default, some CI runners and other parents that ignore it and pass that on; this suite may itself
+# run under one: so each case sets it, neither inherits it): bash can't trap it, the write fails instead and the run ends as an error.
+answer 'mint\n\nrotate\n'; "${DFL[@]}" bash "$work/ca-ends" rotate 2> "$work/pipe.err" | head -c 1 > /dev/null; rc=${PIPESTATUS[0]}
 out="$(cat "$work/pipe.err")"
 [ "$rc" != 0 ] && [ "$(states "$out")" = 1 ] && [[ "$out" == *"interrupted at step"*"nothing was installed"* ]] && [ "$(shm_dirs)" = "$before" ] \
   && [ "$(openssl x509 -noout -fingerprint -sha256 -in "$D/ca.crt")" = "$fp1" ] \
   && ok "stdout a pipe closed early (SIGPIPE): one state line on stderr, unchanged, no key left" || fail "SIGPIPE (rc $rc): $out"
+answer 'mint\n\nrotate\n'; "${IGN_PIPE[@]}" bash "$work/ca-ends" rotate 2> "$work/pipe.err" | head -c 1 > /dev/null; rc=${PIPESTATUS[0]}
+out="$(cat "$work/pipe.err")"
+[ "$rc" != 0 ] && [ "$(states "$out")" = 1 ] && [[ "$out" == *"failed at step"*"nothing was installed"* ]] && [ "$(shm_dirs)" = "$before" ] \
+  && [ "$(openssl x509 -noout -fingerprint -sha256 -in "$D/ca.crt")" = "$fp1" ] \
+  && ok "the same with SIGPIPE ignored from the start: the write fails, one state line, unchanged, no key left" || fail "SIGPIPE ignored (rc $rc): $out"
 
 # --- broken sets ------------------------------------------------------------------------------
 cp -a "$work/set1/." "$D/"
