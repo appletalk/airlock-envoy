@@ -56,9 +56,16 @@ mcp() {  # the MCP tool check under LuaJIT, then the mcp rules end to end (a lit
   mdwe_luajit test/mcp-tools-check.lua && test/mcp-e2e.sh
 }
 # shellcheck disable=SC2329  # run via run()
-intercept() {  # the interception's request check under LuaJIT, then interception end to end
+intercept() {  # the interception's request check under LuaJIT, a seeded fuzz run, then end to end
   command -v luajit >/dev/null || { echo "skipped: no luajit"; return 3; }
-  mdwe_luajit test/anthropic-intercept-check.lua && test/intercept-e2e.sh
+  local fz rc
+  fz="$(mktemp -d)"
+  mdwe_luajit test/anthropic-intercept-check.lua \
+    && python3 -I test/fuzz/run.py --iterations 3000 --seed 1 --out "$fz" \
+    && test/intercept-e2e.sh
+  rc=$?
+  rm -rf "$fz"
+  return "$rc"
 }
 # shellcheck disable=SC2329  # run via run()
 protect() {  # the push check of protected branches: its parser under LuaJIT, then end to end

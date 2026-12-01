@@ -1,2 +1,4 @@
 *.log
 /run/
+fuzz-findings/
+__pycache__/
