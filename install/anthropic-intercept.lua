@@ -63,7 +63,7 @@ M.MAX_TYPE_RAW = 64   -- a model name longer than this is logged as "other"
 M.MAX_ESCAPED = 16384   -- escapes decoded in keys and types, per request
 local escaped_left = 0
 
--- ---- paths (DRAFT: from the lab's summary; complete from the log before enforcing) ----------
+-- ---- paths (from a lab run's log of a real session; a new client version can add some) ------
 -- Each entry: methods ("*" for any) and a Lua pattern for the path without its query, anchored.
 -- An id is a run of letters, digits, _ and -.
 local ID = "[%w_%-]+"
@@ -72,13 +72,20 @@ M.PATHS = {
     -- model calls and token counting
     { "POST", "^/v1/messages$" },
     { "POST", "^/v1/messages/count_tokens$" },
-    -- Remote Control (worker, heartbeat, events, delivery, presence, bridge, stream)
-    { "*", "^/v1/code/sessions$" },
+    -- Remote Control: the session's worker, its heartbeat, events, their delivery and stream,
+    -- client presence, the bridge; archived when it stops, unarchived when it comes back
+    { "POST", "^/v1/code/sessions$" },
     { "*", "^/v1/code/sessions/" .. ID .. "$" },
     { "*", "^/v1/code/sessions/" .. ID .. "/[%w_]+$" },
     { "*", "^/v1/code/sessions/" .. ID .. "/worker/[%w_]+$" },
+    { "*", "^/v1/code/sessions/" .. ID .. "/worker/events/[%w_]+$" },
+    { "*", "^/v1/code/sessions/" .. ID .. "/client/[%w_]+$" },
     { "GET|PATCH", "^/v1/sessions/" .. ID .. "$" },
     { "POST", "^/v1/sessions/" .. ID .. "/archive$" },
+    { "POST", "^/v1/sessions/" .. ID .. "/unarchive$" },
+    -- Not GET /v1/sessions: the account's session list, which the cross-session messaging tools
+    -- read to find other sessions (Remote Control itself never asked for it). Left out, a box
+    -- can't see the account's other sessions, its own Claude or a process holding its login.
     -- startup, fast mode, the training-consent notice, the account
     { "GET", "^/api/claude_cli/bootstrap$" },
     { "GET|HEAD", "^/api/hello$" },
@@ -87,11 +94,13 @@ M.PATHS = {
     { "*", "^/api/claude_code_grove$" },
     { "*", "^/api/oauth/profile$" },
     { "*", "^/api/oauth/claude_cli/roles$" },
+    { "GET", "^/api/oauth/usage$" },
     -- feature flags
     { "*", "^/api/eval/sdk%-" .. ID .. "$" },
   },
   ["platform.claude.com"] = {
     { "POST", "^/v1/oauth/token$" },
+    { "POST", "^/v1/oauth/token/revoke$" },
     { "*", "^/v1/oauth/hello$" },
   },
 }

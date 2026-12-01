@@ -232,8 +232,12 @@ intercept agent-web anthropic prepare
   fetch, MCP servers, documents by URL, the web domain check), and bodies that can't be read
   (default `enforce`: refused with 400 `invalid_request_error`, never sent on). Remote
   Control's event upload is exempt from the reach-out rules. Any error in the check refuses.
-- **The endpoint list is a first draft** from one lab run. Leave `paths` on `log` until the
-  log shows what a week of real use needs, then `enforce`.
+- **The endpoint list comes from lab runs** of a real session (turns, compaction, Remote Control
+  from a phone, login and logout). A new Claude Code version can add endpoints: leave `paths`
+  on `log` until the log shows what a week of real use needs, then `enforce`. The account's
+  session list (`GET /v1/sessions`) is left out on purpose: the cross-session messaging tools
+  read it to find the account's other sessions, Remote Control doesn't. With `paths enforce`,
+  a box can't list them, its Claude or a process holding its login.
 - `platform.claude.com` is open for `/v1/oauth/` only, and its bodies (the login exchange) are
   never read. Each tunnel answers for its own host only (421), and WebSocket upgrades are
   refused (an `h2c` upgrade header is dropped; the request goes on as HTTP/1.1, checked).
