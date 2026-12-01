@@ -1984,7 +1984,7 @@ connection: "%FILTER_STATE(airlock.connection:PLAIN)%"
 kind: intercept
 host: "%REQ(:AUTHORITY)%"
 method: "%REQ(:METHOD)%"
-path: "%REQ_WITHOUT_QUERY(:PATH)%"
+path: "%DYNAMIC_METADATA(airlock.intercept:path)%"
 query_keys: "%DYNAMIC_METADATA(airlock.intercept:query_keys)%"
 route: "%ROUTE_NAME%"
 status: "%RESPONSE_CODE%"
@@ -2169,7 +2169,7 @@ EOF
                 match: { prefix: "/", headers: [{ name: upgrade, present_match: true }] }
                 direct_response: { status: 400, body: { inline_string: "{\\"type\\":\\"error\\",\\"error\\":{\\"type\\":\\"invalid_request_error\\",\\"message\\":\\"airlock-envoy: upgrades are refused here\\"}}" } }
                 response_headers_to_add: [{ header: { key: content-type, value: application/json }, append_action: OVERWRITE_IF_EXISTS_OR_ADD }]
-                typed_per_filter_config: { anthropic-intercept: { "@type": type.googleapis.com/envoy.extensions.filters.http.lua.v3.LuaPerRoute, disabled: true } }
+                metadata: { filter_metadata: { anthropic-intercept: { maskonly: "yes" } } }   # the check only masks the logged path
 EOF
       if [ "$h" = platform.claude.com ]; then
         cat <<EOF
@@ -2182,7 +2182,7 @@ EOF
                 match: { prefix: "/" }
                 direct_response: { status: 400, body: { inline_string: "{\\"type\\":\\"error\\",\\"error\\":{\\"type\\":\\"invalid_request_error\\",\\"message\\":\\"airlock-envoy: platform.claude.com is open for /v1/oauth/ only here\\"}}" } }
                 response_headers_to_add: [{ header: { key: content-type, value: application/json }, append_action: OVERWRITE_IF_EXISTS_OR_ADD }]
-                typed_per_filter_config: { anthropic-intercept: { "@type": type.googleapis.com/envoy.extensions.filters.http.lua.v3.LuaPerRoute, disabled: true } }
+                metadata: { filter_metadata: { anthropic-intercept: { maskonly: "yes" } } }   # the check only masks the logged path
 EOF
       else
         cat <<EOF
@@ -2200,7 +2200,7 @@ EOF
               - name: misdirected
                 match: { prefix: "/" }
                 direct_response: { status: 421, body: { inline_string: "airlock-envoy: this tunnel is for $h only\\n" } }
-                typed_per_filter_config: { anthropic-intercept: { "@type": type.googleapis.com/envoy.extensions.filters.http.lua.v3.LuaPerRoute, disabled: true } }
+                metadata: { filter_metadata: { anthropic-intercept: { maskonly: "yes" } } }   # the check only masks the logged path
 EOF
       if [ "$h" = platform.claude.com ]; then icept_platform_filters "$pfirst"; pfirst=0
       else icept_filters "$first"; first=0; fi

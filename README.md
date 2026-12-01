@@ -257,6 +257,11 @@ intercept agent-web anthropic prepare
   say (`allow server-web-tool,domain-check`), while MCP servers and documents by URL stay refused.
   It names only `server-web-tool`, `mcp`, `url-source`, `agent-toolset`, `remote-resource`,
   `sandbox-egress` and `domain-check`; a body that can't be read is refused whatever it says.
+- **Each request is a log line of its own** (`kind: intercept`): endpoint, status, model, token
+  counts, tool count, and the rule that refused it or would have. Never a body or a credential
+  header; the path is logged without its query (its keys only) and with a Remote Control
+  session's id masked (`cse_MASKED`, `session_MASKED`): with a login it would address that
+  session, and logs travel further than the box.
 - **A conversation can trip the content rules by itself**: a tool input the model wrote that
   holds `"source":{"type":"url"}` or `"networking":{"type":...}` refuses that request and every
   later turn of the conversation (they repeat it). Rare with Claude Code's own tools; put

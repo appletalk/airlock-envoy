@@ -208,6 +208,13 @@ ok(T.decide("unreadable-body", { paths = "log", content = "enforce", allow = aw 
 ok(T.decide("unknown-path", { paths = "enforce", content = "enforce", allow = aw }) == "refuse", "allow: a paths rule can't be allowed")
 ok(T.decide("check-error", { paths = "off", content = "enforce", allow = { ["check-error"] = true } }) == "refuse", "allow: a check error still refuses")
 
+-- ---- the logged path: no query, session ids masked ------------------------------------------
+ok(T.mask_path("/v1/code/sessions/cse_01AbCdEfGhIjKlMnOpQrStUv/worker/events?x=1") == "/v1/code/sessions/cse_MASKED/worker/events", "mask: a Remote Control session id and the query")
+ok(T.mask_path("/v1/sessions/session_01AbCdEfGhIjKlMnOpQrStUv/unarchive") == "/v1/sessions/session_MASKED/unarchive", "mask: a session_ id")
+ok(T.mask_path("/v1/messages/count_tokens") == "/v1/messages/count_tokens", "mask: an ordinary path unchanged")
+ok(T.mask_path("/x/cse_short/session_id") == "/x/cse_short/session_id", "mask: short words after cse_ or session_ unchanged")
+ok(T.mask_path(nil) == "", "mask: no path")
+
 -- ---- the filter, with a fake handle ------------------------------------------------------------
 local function handle(o)
   local resp, dm = nil, {}
@@ -215,7 +222,7 @@ local function handle(o)
   local hdr = { [":method"] = o.method or "POST", [":path"] = o.path or "/v1/messages", ["content-encoding"] = o.enc }
   function h:headers() return { get = function(_, k) return hdr[k] end } end
   function h:metadata()
-    local m = { host = o.host or A, paths = o.paths, content = o.content, allow = o.allow, usage = "yes" }
+    local m = { host = o.host or A, paths = o.paths, content = o.content, allow = o.allow, maskonly = o.maskonly, usage = "yes" }
     return { get = function(_, k) return m[k] end }
   end
   function h:body()
@@ -256,6 +263,10 @@ local rr, dd = handle({ body = both1, paths = "log", content = "log" })
 ok(rr == nil and dd["airlock.intercept:would_refuse"] == "server-web-tool,mcp", "content log: every rule tripped is named")
 r, dm = handle({ body = mcpb, paths = "log", content = "enforce", allow = "server-web-tool,domain-check" })
 ok(r and r.status == "400" and dm["airlock.intercept:refused"] == "mcp", "allow server-web-tool: an MCP server still refused")
+r, dm = handle({ path = "/v1/code/sessions/cse_01AbCdEfGhIjKlMnOpQrStUv/worker?q=1", body = '{"model":"m"}', paths = "log", content = "enforce" })
+ok(dm["airlock.intercept:path"] == "/v1/code/sessions/cse_MASKED/worker", "the filter logs the masked path")
+r, dm = handle({ path = "/v1/code/sessions/cse_01AbCdEfGhIjKlMnOpQrStUv/x", body = web, paths = "enforce", content = "enforce", maskonly = "yes" })
+ok(r == nil and dm["airlock.intercept:path"] == "/v1/code/sessions/cse_MASKED/x" and dm["airlock.intercept:refused"] == nil, "maskonly (a route Envoy answers itself): the path masked, nothing checked")
 r, dm = handle({ body = web, paths = "log", content = "off" })
 ok(r == nil and dm["airlock.intercept:would_refuse"] == nil, "content off: passes, nothing said")
 r, dm = handle({ path = "/v1/agents", body = '{"model":"m"}', paths = "log", content = "enforce" })
