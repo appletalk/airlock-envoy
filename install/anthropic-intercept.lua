@@ -463,11 +463,20 @@ end
 
 -- The path as logged: without its query, and a Remote Control session's id (cse_..., session_...)
 -- masked: the log's readers have no use for it, and with a login it would address that session.
-local ID16 = string.rep("%w", 16) .. "%w*"
+-- By position (the segment after /v1/code/sessions/ or /v1/sessions/, whatever its characters,
+-- its kind prefix kept) and by shape anywhere (cse_ or session_ and 16 or more id characters).
+local IDC = "[%w_%-]"
+local ID16 = string.rep(IDC, 16) .. IDC .. "*"
+local function mask_segment(pre, seg)
+  local kind = match(seg, "^(%l+)_")
+  return pre .. (kind and (kind .. "_MASKED") or "MASKED")
+end
 function M.mask_path(p)
   local bare = match(p or "", "^[^?]*")
-  bare = string.gsub(bare, "cse_" .. ID16, "cse_MASKED")
-  bare = string.gsub(bare, "session_" .. ID16, "session_MASKED")
+  bare = string.gsub(bare, "^(/v1/code/sessions/)([^/]+)", mask_segment)
+  bare = string.gsub(bare, "^(/v1/sessions/)([^/]+)", mask_segment)
+  bare = string.gsub(bare, "[Cc][Ss][Ee]_" .. ID16, "cse_MASKED")
+  bare = string.gsub(bare, "[Ss][Ee][Ss][Ss][Ii][Oo][Nn]_" .. ID16, "session_MASKED")
   return bare
 end
 
@@ -477,7 +486,8 @@ function envoy_on_request(h)
   pcall(function()
     h:streamInfo():dynamicMetadata():set(NS, "path", M.mask_path(h:headers():get(":path")))
   end)
-  if h:metadata():get("maskonly") == "yes" then return end
+  local okmo, maskonly = pcall(function() return h:metadata():get("maskonly") end)
+  if okmo and maskonly == "yes" then return end
   local ok, out = pcall(check_request, h)
   if not ok then return refuse(h, "check-error") end
   local okm = pcall(function()

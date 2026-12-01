@@ -2068,8 +2068,9 @@ EOF
               suppress_envoy_headers: true
 EOF
 }
-# The routes Envoy answers itself (direct_response) turn the request check off: it would refuse
-# them first, with its own reason. Every route that goes upstream carries the check's settings;
+# The routes Envoy answers itself (direct_response) run the check in mask-only mode (route
+# metadata maskonly): it writes the logged path and checks nothing, which would refuse them first
+# with its own reason. Every route that goes upstream carries the check's settings;
 # a route without them is refused by the check (missing settings read as enforce).
 # One internal listener per intercepting listener and host: Envoy ends the box's TLS with the
 # host's certificate from airlock-envoy-ca (an SDS file: a rotation is read within a second, no
@@ -2151,7 +2152,7 @@ icept_listeners() {
           generate_request_id: false
           access_log:
 EOF
-      log_entries "          " "$log" "" "$(icept_log_fields "$l")" req_without_query
+      log_entries "          " "$log" "" "$(icept_log_fields "$l")"
       cat <<EOF
           route_config:
             name: "$id"

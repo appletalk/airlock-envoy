@@ -150,6 +150,7 @@ code=$(post "$PXA" /v1/code/sessions/cse_017abc/worker/events "$rc_body")
 # A real-length session id, on a checked route and on one Envoy answers itself: masked in the log.
 post "$PXA" /v1/code/sessions/cse_01AbCdEfGhIjKlMnOpQrStUv/worker/heartbeat '{}' >/dev/null
 cx "$PXA" -o /dev/null https://platform.claude.com/v1/sessions/session_01AbCdEfGhIjKlMnOpQrStUv/x
+post "$PXA" /v1/code/sessions/cse_01Ab-Cd_EfGhIjKlMnOp-QrStUv/worker/heartbeat '{}' >/dev/null
 [ "$code" = 404 ] && ok "Remote Control's event upload naming MCP passes upstream (the fake's 404)" || fail "RC events: $code"
 # 5. Each tunnel answers for its own host only; platform for /v1/oauth/ only; no upgrades.
 code=$(cx "$PXA" -o /dev/null -w '%{http_code}' -H 'host: platform.claude.com' https://api.anthropic.com/v1/models)
@@ -332,9 +333,9 @@ jq -e -s 'map(select(.kind == "intercept" and .listener == "e" and .would_refuse
   && ok "log: on e (content log) the web tool passed, would_refuse says so" || fail "log: would_refuse on e"
 jq -e -s 'map(select(.kind == "intercept" and .exempt == "remote-control-events:mcp")) | length == 1' "$L" >/dev/null \
   && ok "log: the Remote Control upload marked exempt" || fail "log: exempt"
-jq -e -s 'map(select(.kind == "intercept" and .path == "/v1/code/sessions/cse_MASKED/worker/heartbeat")) | length == 1' "$L" >/dev/null \
+jq -e -s 'map(select(.kind == "intercept" and .path == "/v1/code/sessions/cse_MASKED/worker/heartbeat")) | length == 2' "$L" >/dev/null \
   && jq -e -s 'map(select(.kind == "intercept" and .path == "/v1/sessions/session_MASKED/x" and .status == 400)) | length == 1' "$L" >/dev/null \
-  && ! grep -q 01AbCdEfGhIjKlMnOpQrStUv "$L" \
+  && ! grep -q -e 01AbCdEfGhIjKlMnOpQrStUv -e QrStUv "$L" \
   && ok "log: session ids masked, on a checked route and on one Envoy answers itself; the raw id nowhere" || fail "log: session id masking"
 jq -e -s 'map(select(.kind == "intercept" and .query_keys == "domain" and .path == "/api/web/domain_info")) | length >= 1' "$L" >/dev/null \
   && ok "log: the path without its query, the query's keys only" || fail "log: query"

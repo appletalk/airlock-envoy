@@ -214,6 +214,10 @@ ok(T.mask_path("/v1/sessions/session_01AbCdEfGhIjKlMnOpQrStUv/unarchive") == "/v
 ok(T.mask_path("/v1/messages/count_tokens") == "/v1/messages/count_tokens", "mask: an ordinary path unchanged")
 ok(T.mask_path("/x/cse_short/session_id") == "/x/cse_short/session_id", "mask: short words after cse_ or session_ unchanged")
 ok(T.mask_path(nil) == "", "mask: no path")
+ok(T.mask_path("/v1/code/sessions/cse_01AbCd-EfGh_IjKlMnOpQr-StUv/worker") == "/v1/code/sessions/cse_MASKED/worker", "mask: an id with - and _ in it, by position")
+ok(T.mask_path("/v1/sessions/0123456789abcdef/archive") == "/v1/sessions/MASKED/archive", "mask: an id with no kind prefix, by position")
+ok(T.mask_path("/x/CSE_01AbCdEfGhIjKlMnOpQrStUv-rest/y") == "/x/cse_MASKED/y", "mask: another case, a suffix after - kept nowhere")
+ok(T.mask_path("/v1/code/sessions") == "/v1/code/sessions", "mask: the collection itself unchanged")
 
 -- ---- the filter, with a fake handle ------------------------------------------------------------
 local function handle(o)
