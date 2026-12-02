@@ -78,7 +78,7 @@ out="$(ca mint 2>&1)"; rc=$?
 for a in '\n' 'yes\n' '' 'mint\nx\n' 'mint\n' ' mint\n' 'mint \n' 'mint\n \n' 'mint\n\t\n' 'mint\nmint\n'; do
   answer "$a"
   out="$(ca mint 2>&1)"; rc=$?
-  [ "$rc" != 0 ] && [[ "$out" == *"at step"*"nothing was installed"* ]] && [ -z "$(ls -A "$D" 2>/dev/null)" ] \
+  [ "$rc" != 0 ] && [[ "$out" =~ (at\ step|before\ step\ 1).*nothing\ was\ installed ]] && [ -z "$(ls -A "$D" 2>/dev/null)" ] \
     && [ "$(shm_dirs)" = "$before" ] \
     && ok "mint answered '${a//\\n/|}': stopped, nothing installed, no temporary key left" || fail "mint answered '$a' (rc $rc): $out"
 done
@@ -266,9 +266,9 @@ for _ in $(seq 100); do grep -q 'Type "mint"' "$work/prompt.out" && break; sleep
 kill -TERM "$pid"; wait "$pid"; rc=$?
 exec 7>&-; rm -f "$work/answers"
 out="$(cat "$work/prompt.out")"
-[ "$rc" != 0 ] && [[ "$out" == *"interrupted at step 2: nothing was installed; the installed set is unchanged"* ]] \
+[ "$rc" != 0 ] && [[ "$out" == *"interrupted before step 1: nothing was installed; the installed set is unchanged"* ]] \
   && [ "$(openssl x509 -noout -fingerprint -sha256 -in "$D/ca.crt")" = "$fp1" ] && [ "$(shm_dirs)" = "$before" ] \
-  && ok "SIGTERM at a prompt: interrupted at step 2, unchanged, no key left" || fail "signal at a prompt (rc $rc): $out"
+  && ok "SIGTERM at the confirmation: interrupted before step 1, unchanged, no key left" || fail "signal at a prompt (rc $rc): $out"
 
 sed 's#^run() { "$@"; }#run() { [ -z "${SLOW_RUN:-}" ] || sleep 30 9>\&-; "$@"; }#' "$work/ca" > "$work/ca-slow"
 answer 'mint\n'; setsid env SLOW_RUN=1 bash "$work/ca-slow" rotate > "$work/slow.out" 2>&1 & pid=$!
@@ -357,11 +357,15 @@ answer 'mint\n'; out="$(FAIL_RUN=1 bash "$work/ca-ends" rotate 2>&1)"; rc=$?
 chmod 0750 "$D"; rm -f "$D/.new.stale"
 [ "$rc" != 0 ] && [ "$(states "$out")" = 1 ] && [ "$(shm_dirs)" = "$before" ] \
   && ok "the target directory read-only: the exit trap still gives its state line" || fail "read-only target (rc $rc): $out"
+# Answered "mint" only: the run must go through steps 1 to 4 to the install's prompt with no
+# other prompt between, and the CA key must be gone there (it never waits while the key exists).
 at_prompt "$work/nokey.out"
-keys="$(for d in $(shm_dirs); do find "$d" -name '*.key'; done)"
+printf 'mint\n' >&7
+for _ in $(seq 200); do grep -q 'Type "rotate"' "$work/nokey.out" && break; sleep 0.05; done
+cakeys="$(for d in $(shm_dirs); do find "$d" -name 'ca.key' -o -name 'probe-*.key'; done)"
 kill -TERM "$pid"; wait "$pid"; exec 7>&-; rm -f "$work/answers"
-[ -z "$keys" ] && grep -q 'Steps 1 to 4 run without a pause' "$work/nokey.out" \
-  && ok "at the confirmation no key exists yet: steps 1 to 4 then run without a pause" || fail "a key at the prompt: $keys"
+grep -q 'Type "rotate"' "$work/nokey.out" && [ "$(grep -c 'Type "\|Enter to continue' "$work/nokey.out")" = 2 ] && [ -z "$cakeys" ] \
+  && ok "one answer (mint) runs steps 1 to 4 to the install's prompt, no pause between; the CA key gone there" || fail "pause or key at the install prompt: $cakeys / $(grep -c 'Type "\|Enter to continue' "$work/nokey.out")"
 # Signals bash has no default trap for, while the CA key exists.
 for sig in USR1 ALRM PROF IO PWR STKFLT RTMIN RTMIN+3 RTMAX; do
   at_prompt "$work/exotic.out" KEY

@@ -9,8 +9,10 @@
 #
 #   airlock-envoy-ca mint [--days <n>] [--dry-run]
 #       as root, on a terminal: the first set. Steps through: says what each step does and
-#       which commands it runs, then waits (Enter continues; making the CA needs the word
-#       "mint"). --dry-run prints the steps and changes nothing (any user, no terminal).
+#       which commands it runs. One confirmation (the word "mint") before the CA is made, after
+#       which making, signing, checking and destroying the key run without a pause; one more
+#       before the install (Enter). --dry-run prints the steps and changes nothing (any user, no
+#       terminal).
 #       <n>: 1 to 397, default 90
 #   airlock-envoy-ca rotate [--days <n>] [--dry-run]
 #       the same, replacing the set in place (installing needs the word "rotate"). Envoy
@@ -62,15 +64,16 @@ SHM_PREFIX=/dev/shm/airlock-envoy-ca   # the key directory: <prefix>.<random>
 # root's own directories, never a link. Nothing while a run holds the lock (its own directory is
 # no leftover).
 stray_keys() {
-  local d
+  local d lk=""
   if [ -e "$LOCK" ]; then
     { exec {lk}< "$LOCK"; } 2>/dev/null || return 0
     flock -n "$lk" || { exec {lk}<&-; return 0; }
-    exec {lk}<&-
   fi
+  # The lock held through the scan: a run starting meanwhile can't have its directory named.
   for d in "$SHM_PREFIX".*; do
     [ -d "$d" ] && [ ! -L "$d" ] && [ -O "$d" ] && printf '%s\n' "$d"
   done
+  [ -z "${lk:-}" ] || exec {lk}<&-
   return 0
 }
 APPLY=/usr/local/sbin/airlock-envoy-apply   # publishes the CA beside intercepting listeners' sockets
@@ -374,7 +377,7 @@ INTRO
   # number of days, so a leaf outlives its CA by the seconds between the two steps).
   local -A serial=()
   local leaf_end=(-days "$days") ca_end='<the-CA-end-date>'
-  if openssl x509 -help 2>&1 | grep -q -- '-not_after'; then leaf_end=(-not_after "$ca_end"); fi
+  if openssl x509 -help 2>&1 | grep -c -- '-not_after' >/dev/null; then leaf_end=(-not_after "$ca_end"); fi
   for h in "${HOSTS[@]}"; do
     if [ "$dry" = 1 ]; then serial[$h]='0x<random 128 bits>'; else serial[$h]="0x$(openssl rand -hex 16)"; fi
     alt+="$(ext_section "$h" "DNS:$h")"$'\n'
@@ -396,7 +399,7 @@ INTRO
   # One confirmation for both steps, then steps 1 to 4 without a pause: the CA key exists only
   # while they run, never across a wait for an answer.
   printf '\n  %s\n' "Steps 1 to 4 run without a pause from here: the CA key exists only while they run."
-  ask_word mint
+  stepno=0; ask_word mint; stepno=2   # nothing has run at the question: a stop there is before step 1
   if [ "$dry" = 0 ]; then
     stepno=1
     X=run ca_cmds 2>"$tmp/err" || { head -5 "$tmp/err" >&2; die "making the CA failed"; }

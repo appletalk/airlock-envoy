@@ -44,7 +44,9 @@ class H(BaseHTTPRequestHandler):
         pass
 
     REWRITE = ("x-http-method-override", "x-http-method", "x-method-override", "x-original-url",
-               "x-rewrite-url", "x-original-method", "x-forwarded-host", "x-forwarded-for", "forwarded")
+               "x-rewrite-url", "x-original-method", "x-forwarded-host", "x-forwarded-for", "forwarded",
+               "x-forwarded", "forwarded-for", "x-original-uri", "x-rewrite-uri", "x-real-ip",
+               "x-client-ip", "x-envoy-original-path")
 
     def rewrite_headers(self):
         """The method-override, rewrite and forwarding headers that arrived (names only)."""

@@ -252,9 +252,10 @@ intercept agent-web anthropic prepare
 - `platform.claude.com` is open for `/v1/oauth/` only, and its bodies (the login exchange) are
   never read. Each tunnel answers for its own host only (421), and WebSocket upgrades are
   refused (an `h2c` upgrade header is dropped; the request goes on as HTTP/1.1, checked).
-  Method-override, rewrite and forwarding headers (`x-http-method-override`, `x-original-url`,
-  `x-rewrite-url`, `x-forwarded-*`, `forwarded` and kin) are dropped on both hosts, as on the
-  plain-HTTP routes: the host acts on the path and method the check read.
+  Envoy's own, method-override, rewrite and forwarding headers (`x-envoy-*`,
+  `x-http-method-override`, `x-original-url`/`-uri`, `x-rewrite-url`/`-uri`, `x-forwarded*`,
+  `forwarded`, `x-real-ip` and kin) are dropped on both hosts: the host acts on the path and
+  method the check read.
 - **`allow <rule>,...`** (with `content enforce`) lets the named reach-out rules through as
   warnings on that listener, the rest of content still refused: a web agent's own research tools,
   say (`allow server-web-tool,domain-check`), while MCP servers and documents by URL stay refused.

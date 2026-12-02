@@ -918,8 +918,11 @@ fields="$({ "$apply" --render "$work/site"; "$apply" --render-web "$work/site"; 
 if [ "$fields" = "%REQ(:AUTHORITY)% %REQ(:METHOD)% %REQ(:PATH)% " ]; then echo "ok   logs name no request header (only method, authority, path)"
 else echo "FAIL logs name request fields beyond method, authority, path: $fields"; fails=$((fails+1)); fi
 # What a box chooses is capped in every log line (a line past journald's 48 KiB arrives split).
-uncapped="$({ "$apply" --render "$work/site"; "$apply" --render-web "$work/site"; } | grep -o '%REQ(:\(PATH\|AUTHORITY\|METHOD\))%' | sort -u | tr '\n' ' ')"
-if [ -z "$uncapped" ]; then echo "ok   logs cap the path, authority and method"
+printf 'a @anthropic\nclient a t\nintercept a anthropic on\n' > "$work/site-icept"
+icept_r="$("$apply" --render "$work/site-icept")"
+uncapped="$({ "$apply" --render "$work/site"; "$apply" --render-web "$work/site"; echo "$icept_r"; } | grep -o '%REQ(:\(PATH\|AUTHORITY\|METHOD\))%\|%DYNAMIC_METADATA(airlock.intercept:\(path\|query_keys\|typed_tools\|exempt\|model\))%' | sort -u | tr '\n' ' ')"
+[ "$(grep -c 'kind: intercept' <<< "$icept_r")" -ge 1 ] || uncapped+="(no intercept line rendered) "
+if [ -z "$uncapped" ]; then echo "ok   logs cap the path, authority and method, and the intercept lines' path, query keys, tool types"
 else echo "FAIL uncapped request fields in a log: $uncapped"; fails=$((fails+1)); fi
 # log-journal on: every access log goes to stdout too (the journal), with the same fields, the
 # header rule above included; off (the default): file only. Bad values refused.

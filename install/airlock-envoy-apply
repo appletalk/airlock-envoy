@@ -2036,15 +2036,18 @@ icept_filters() {  # icept_filters <first: 1 or 0>
           # (No json_to_metadata: it parses the whole body in memory, unbounded, before the check
           # runs. The check reads the model and stream for the log itself.)
           # Headers that could make the host act on another path or method than the one the
-          # check read (method overrides, rewrite and forwarding headers): the plain-HTTP
-          # routes strip the same. Claude Code sends none of them. Before the check.
+          # check read, or take the box's word for where a request came from: Envoy's own,
+          # method overrides, rewrite and forwarding headers (the plain-HTTP routes strip these
+          # too, among others). Claude Code sends none of them. Before the check.
           - name: strip-rewrite-headers
             typed_config:
               "@type": type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation
               mutations:
                 request_mutations:
-                - remove_on_match: { key_matcher: { prefix: "x-forwarded-", ignore_case: true } }
-                - remove_on_match: { key_matcher: { safe_regex: { regex: "(?i)forwarded|x-original-url|x-rewrite-url|x-original-method" } } }
+                - remove_on_match: { key_matcher: { prefix: "x-envoy-", ignore_case: true } }
+                - remove_on_match: { key_matcher: { prefix: "x-forwarded", ignore_case: true } }
+                - remove_on_match: { key_matcher: { safe_regex: { regex: "(?i)forwarded(-for)?|x-real-ip|x-client-ip|x-request-id" } } }
+                - remove_on_match: { key_matcher: { safe_regex: { regex: "(?i)x-original-(url|uri|method)|x-rewrite-(url|uri)" } } }
                 - remove_on_match: { key_matcher: { safe_regex: { regex: "(?i)x-http-method|x-http-method-override|x-method-override" } } }
           - name: anthropic-intercept
             typed_config:
@@ -2098,15 +2101,18 @@ icept_platform_filters() {  # icept_platform_filters <first: 1 or 0>
   cat <<'EOF'
           http_filters: &icept_platform_filters
           # Headers that could make the host act on another path or method than the one the
-          # check read (method overrides, rewrite and forwarding headers): the plain-HTTP
-          # routes strip the same. Claude Code sends none of them. Before the check.
+          # check read, or take the box's word for where a request came from: Envoy's own,
+          # method overrides, rewrite and forwarding headers (the plain-HTTP routes strip these
+          # too, among others). Claude Code sends none of them. Before the check.
           - name: strip-rewrite-headers
             typed_config:
               "@type": type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation
               mutations:
                 request_mutations:
-                - remove_on_match: { key_matcher: { prefix: "x-forwarded-", ignore_case: true } }
-                - remove_on_match: { key_matcher: { safe_regex: { regex: "(?i)forwarded|x-original-url|x-rewrite-url|x-original-method" } } }
+                - remove_on_match: { key_matcher: { prefix: "x-envoy-", ignore_case: true } }
+                - remove_on_match: { key_matcher: { prefix: "x-forwarded", ignore_case: true } }
+                - remove_on_match: { key_matcher: { safe_regex: { regex: "(?i)forwarded(-for)?|x-real-ip|x-client-ip|x-request-id" } } }
+                - remove_on_match: { key_matcher: { safe_regex: { regex: "(?i)x-original-(url|uri|method)|x-rewrite-(url|uri)" } } }
                 - remove_on_match: { key_matcher: { safe_regex: { regex: "(?i)x-http-method|x-http-method-override|x-method-override" } } }
           - name: anthropic-intercept
             typed_config:

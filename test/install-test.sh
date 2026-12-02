@@ -562,7 +562,7 @@ out="$(x airlock-envoy-apply 2>&1)" && rc=0 || rc=$?
 ck "intercept on: applied, Envoy active with the intercepting listeners, the socket not recreated; the change was listed" \
    '[ "$rc" = 0 ] && x grep -q "icept-c-anthropic-api.anthropic.com" /etc/airlock-envoy/envoy.yaml && [ "$(x systemctl is-active airlock-envoy)" = active ] && [ "$(x stat -c %i "$S")" = "$ino" ] && [[ "$out" == *"+ c-anthropic intercept anthropic on"* ]]'
 fp1="$(x sha256sum "$CA_RUN" | cut -c1-64)"
-x sh -c 'printf "mint\n\nrotate\n" | script -qec "airlock-envoy-ca rotate" /dev/null' >/dev/null 2>&1 || true
+x sh -c 'printf "mint\nrotate\n" | script -qec "airlock-envoy-ca rotate" /dev/null' >/dev/null 2>&1 || true
 ck "rotate: the new CA published beside the socket (airlock-envoy-ca runs --publish-ca)" \
    '[ "$(x sha256sum "$CA_RUN" | cut -c1-64)" != "$fp1" ] && [ "$(xsum /etc/airlock-envoy/intercept/ca.crt)" = "$(xsum "$CA_RUN")" ] && [ "$(xsum /etc/airlock-envoy/intercept/ca.crt)" = "$(xsum "$CA_ETC")" ]'
 site

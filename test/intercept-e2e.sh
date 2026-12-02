@@ -118,7 +118,9 @@ out="$(cx "$PXA" -H "authorization: $TOKEN" -H 'accept-encoding: gzip, br' https
 # Method-override, rewrite and forwarding headers are stripped on both hosts (the check read the
 # path and method the host acts on); the plain-HTTP routes strip the same.
 rw=(-H 'X-HTTP-Method-Override: DELETE' -H 'X-HTTP-Method: DELETE' -H 'X-Method-Override: DELETE' -H 'X-Original-URL: /v1/sessions'
-    -H 'X-Rewrite-URL: /v1/sessions' -H 'X-Original-Method: DELETE' -H 'X-Forwarded-Host: evil.example' -H 'X-Forwarded-For: 192.0.2.1' -H 'Forwarded: host=evil.example')
+    -H 'X-Rewrite-URL: /v1/sessions' -H 'X-Original-Method: DELETE' -H 'X-Forwarded-Host: evil.example' -H 'X-Forwarded-For: 192.0.2.1' -H 'Forwarded: host=evil.example'
+    -H 'X-Forwarded: a' -H 'Forwarded-For: 192.0.2.1' -H 'X-Original-URI: /v1/sessions' -H 'X-Rewrite-URI: /v1/sessions'
+    -H 'X-Real-IP: 192.0.2.1' -H 'X-Client-IP: 192.0.2.1' -H 'X-Envoy-Original-Path: /v1/sessions')
 out="$(cx "$PXA" -H "authorization: $TOKEN" "${rw[@]}" https://api.anthropic.com/v1/models)"
 [ "$(jq -c .rewrite_headers <<< "$out" 2>/dev/null)" = '[]' ] && [ "$(jq -r .saw_authorization <<< "$out")" = true ] \
   && ok "rewrite and method-override headers stripped toward api.anthropic.com (the login still goes)" || fail "rewrite headers upstream (api): $out"
