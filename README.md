@@ -252,6 +252,9 @@ intercept agent-web anthropic prepare
 - `platform.claude.com` is open for `/v1/oauth/` only, and its bodies (the login exchange) are
   never read. Each tunnel answers for its own host only (421), and WebSocket upgrades are
   refused (an `h2c` upgrade header is dropped; the request goes on as HTTP/1.1, checked).
+  Method-override, rewrite and forwarding headers (`x-http-method-override`, `x-original-url`,
+  `x-rewrite-url`, `x-forwarded-*`, `forwarded` and kin) are dropped on both hosts, as on the
+  plain-HTTP routes: the host acts on the path and method the check read.
 - **`allow <rule>,...`** (with `content enforce`) lets the named reach-out rules through as
   warnings on that listener, the rest of content still refused: a web agent's own research tools,
   say (`allow server-web-tool,domain-check`), while MCP servers and documents by URL stay refused.
@@ -261,7 +264,9 @@ intercept agent-web anthropic prepare
   counts, tool count, and the rule that refused it or would have. Never a body or a credential
   header; the path is logged without its query (its keys only) and with a Remote Control
   session's id masked (`cse_MASKED`, `session_MASKED`): with a login it would address that
-  session, and logs travel further than the box.
+  session, and logs travel further than the box. What the box chooses is capped in the line
+  (path 1 KiB, query keys 512 bytes, Host 256), so a line never passes journald's 48 KiB and
+  arrives split and unread.
 - **A conversation can trip the content rules by itself**: a tool input the model wrote that
   holds `"source":{"type":"url"}` or `"networking":{"type":...}` refuses that request and every
   later turn of the conversation (they repeat it). Rare with Claude Code's own tools; put
@@ -626,9 +631,11 @@ a failed apply ("Applied: NO").
 Decrypting the Anthropic tunnel (to see and check its requests) needs certificates the boxes
 trust for those hosts. `airlock-envoy-ca` makes them: a new CA that may vouch only for the
 built-in `anthropic` host names (a name constraint: not the names under them, no IP address, no
-URI or email name; probes prove it before anything is installed), one certificate per host, and the CA key, kept
-in memory only, destroyed before the install. Nothing can sign with it afterwards; a new set is
-a new run.
+URI or email name; probes prove it before anything is installed), one certificate per host
+(ending when the CA does, on openssl 3.4 and later), and the CA key, kept in memory only,
+destroyed before the install. The run asks once before the key exists, then makes, signs,
+checks and destroys without a pause, so the key is never there across a wait for an answer.
+Nothing can sign with it afterwards; a new set is a new run.
 
 ```
 airlock-envoy-ca mint --dry-run     # every step and its commands; changes nothing
@@ -638,8 +645,10 @@ sudo airlock-envoy-ca rotate        # a new set in place: boxes trusting the old
 ```
 
 `airlock-envoy-ca-check.timer` checks it daily: a journal warning and a failed unit from 14 days
-before expiry (critical from 3), for a broken set, and when Envoy serves another certificate or
-its admin socket doesn't answer, so a notifier hooked to the unit (`OnFailure=`) hears of it.
+before expiry (critical from 3), for a broken set, when Envoy serves another certificate or
+its admin socket doesn't answer, and for a key directory a killed run left in `/dev/shm` (only
+SIGKILL skips the clean-up; the next run removes it first), so a notifier hooked to the unit
+(`OnFailure=`) hears of it.
 Envoy uses the set only for a listener that intercepts; until then it is inert.
 
 ### The kill switch

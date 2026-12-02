@@ -83,6 +83,7 @@ line holds the refusal.
 No rendered log format names a request header, because Envoy's access log sees headers *after*
 the credential is added (a test checks this). Envoy runs at log level `warn`.
 
-`path` is the whole request path, query string included: a secret a client puts in a query
-parameter is logged. GitHub App minting logs to its unit's journal (`journalctl -u
+`path` is the request path, query string included, up to 4 KiB (`authority` up to 256 bytes,
+so a line never passes journald's 48 KiB): a secret a client puts in a query parameter is
+logged. GitHub App minting logs to its unit's journal (`journalctl -u
 airlock-envoy-mint`), not here.

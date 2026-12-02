@@ -115,6 +115,20 @@ first=$(jq -r .first <<< "$out" 2>/dev/null)
 out="$(cx "$PXA" -H "authorization: $TOKEN" -H 'accept-encoding: gzip, br' https://api.anthropic.com/v1/models)"
 [ "$(jq -r .accept_encoding <<< "$out" 2>/dev/null)" = "gzip, br" ] && [ "$(jq -r .saw_authorization <<< "$out")" = true ] \
   && ok "the box's Accept-Encoding and its login reach upstream unchanged" || fail "headers upstream: $out"
+# Method-override, rewrite and forwarding headers are stripped on both hosts (the check read the
+# path and method the host acts on); the plain-HTTP routes strip the same.
+rw=(-H 'X-HTTP-Method-Override: DELETE' -H 'X-HTTP-Method: DELETE' -H 'X-Method-Override: DELETE' -H 'X-Original-URL: /v1/sessions'
+    -H 'X-Rewrite-URL: /v1/sessions' -H 'X-Original-Method: DELETE' -H 'X-Forwarded-Host: evil.example' -H 'X-Forwarded-For: 192.0.2.1' -H 'Forwarded: host=evil.example')
+out="$(cx "$PXA" -H "authorization: $TOKEN" "${rw[@]}" https://api.anthropic.com/v1/models)"
+[ "$(jq -c .rewrite_headers <<< "$out" 2>/dev/null)" = '[]' ] && [ "$(jq -r .saw_authorization <<< "$out")" = true ] \
+  && ok "rewrite and method-override headers stripped toward api.anthropic.com (the login still goes)" || fail "rewrite headers upstream (api): $out"
+out="$(cx "$PXA" "${rw[@]}" -H 'content-type: application/x-www-form-urlencoded' --data 'grant_type=x' https://platform.claude.com/v1/oauth/token)"
+[ "$(jq -c .rewrite_headers <<< "$out" 2>/dev/null)" = '[]' ] && [ "$(jq -r .access_token <<< "$out")" = fake-access ] \
+  && ok "the same toward platform.claude.com" || fail "rewrite headers upstream (platform): $out"
+# A huge path and Host (Envoy takes headers up to 60 KiB): capped in the log line (below).
+long="$(head -c 30000 /dev/zero | tr '\0' 'a')"
+cx "$PXA" -o /dev/null "https://api.anthropic.com/v1/longpath-$long?k$long=1"
+cx "$PXA" -o /dev/null -H "host: x$long.example" https://api.anthropic.com/v1/models
 # 3. A TLS 1.2 client is refused.
 cx "$PXA" --tls-max 1.2 -o /dev/null https://api.anthropic.com/v1/models; rc=$?
 [ "$rc" = 35 ] && ok "a TLS 1.2 client is refused (curl 35)" || fail "TLS 1.2 client: curl $rc"
@@ -323,6 +337,11 @@ done
 il() { jq -c "select(.kind == \"intercept\")${1:-}" "$L"; }
 jq -e -s 'map(select(.kind == "intercept" and .listener == "a" and .user == "t" and .path == "/v1/messages" and .model == "claude-test" and .input_tokens == 11 and .output_tokens == 5 and .upstream_tls == "TLSv1.3")) | length >= 1' "$L" >/dev/null \
   && ok "log: a's model call with listener, user, model, tokens, upstream TLS 1.3" || fail "log: model call line: $(il | head -2)"
+jq -e -s 'map(select(.kind == "intercept" and ((.path // "") | startswith("/v1/longpath-")))) | length == 1' "$L" >/dev/null \
+  && jq -e -s 'map(select(.kind == "intercept" and ((.path // "") | startswith("/v1/longpath-")) and (.path | length) <= 1024 and (.query_keys | length) <= 512)) | length == 1' "$L" >/dev/null \
+  && jq -e -s 'map(select(.kind == "intercept" and .status == 421 and ((.host // "") | startswith("xaaa")) and (.host | length) <= 256)) | length == 1' "$L" >/dev/null \
+  && [ "$(awk 'length > 8192' "$L" | wc -l)" = 0 ] \
+  && ok "log: a 30 KB path, query key and Host are capped (no line over 8 KiB)" || fail "log caps: $(il '| select((.path // "") | startswith("/v1/longpath-")) | {p: (.path|length), q: (.query_keys|length)}')"
 jq -e -s 'map(select(.kind == "intercept" and .stream == true and .output_tokens == 7 and .cache_read_tokens == 3)) | length == 1' "$L" >/dev/null \
   && ok "log: the stream's usage, read after the gzip was unpacked" || fail "log: stream usage: $(il '| select(.stream != null)')"
 jq -e -s 'map(select(.kind == "intercept" and .refused == "server-web-tool" and .refused_type == "web_search_20250305" and .status == 400)) | length >= 2' "$L" >/dev/null \

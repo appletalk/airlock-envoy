@@ -914,14 +914,18 @@ else echo "FAIL client manifest: an unknown listener was accepted"; fails=$((fai
 # No log format may name a request field other than method, authority and path: a credential
 # Envoy adds is a request header, and the log sees headers after the injection.
 printf 'http api.example.com rules github-api credential c1\nhttp g.example.com rules git credential c2\np @anthropic web http://api.example.com http://g.example.com 10.0.0.1:6443\nclient p t\n' > "$work/site"
-fields="$({ "$apply" --render "$work/site"; "$apply" --render-web "$work/site"; } | grep -o '%REQ([^)]*)%\|%RESP([^)]*)%\|%REQ_WITHOUT_QUERY([^)]*)%\|%DOWNSTREAM_PEER[A-Z_]*%' | sort -u | tr '\n' ' ')"
+fields="$({ "$apply" --render "$work/site"; "$apply" --render-web "$work/site"; } | grep -o '%REQ([^)]*)\(:[0-9]*\)\?%\|%RESP([^)]*)%\|%REQ_WITHOUT_QUERY([^)]*)%\|%DOWNSTREAM_PEER[A-Z_]*%' | sed 's/):[0-9]*%$/)%/' | sort -u | tr '\n' ' ')"
 if [ "$fields" = "%REQ(:AUTHORITY)% %REQ(:METHOD)% %REQ(:PATH)% " ]; then echo "ok   logs name no request header (only method, authority, path)"
 else echo "FAIL logs name request fields beyond method, authority, path: $fields"; fails=$((fails+1)); fi
+# What a box chooses is capped in every log line (a line past journald's 48 KiB arrives split).
+uncapped="$({ "$apply" --render "$work/site"; "$apply" --render-web "$work/site"; } | grep -o '%REQ(:\(PATH\|AUTHORITY\|METHOD\))%' | sort -u | tr '\n' ' ')"
+if [ -z "$uncapped" ]; then echo "ok   logs cap the path, authority and method"
+else echo "FAIL uncapped request fields in a log: $uncapped"; fails=$((fails+1)); fi
 # log-journal on: every access log goes to stdout too (the journal), with the same fields, the
 # header rule above included; off (the default): file only. Bad values refused.
 printf 'log-journal on\n' >> "$work/site"
 lj="$({ "$apply" --render "$work/site"; "$apply" --render-web "$work/site"; })"
-ljfields="$(grep -o '%REQ([^)]*)%\|%RESP([^)]*)%\|%REQ_WITHOUT_QUERY([^)]*)%\|%DOWNSTREAM_PEER[A-Z_]*%' <<< "$lj" | sort -u | tr '\n' ' ')"
+ljfields="$(grep -o '%REQ([^)]*)\(:[0-9]*\)\?%\|%RESP([^)]*)%\|%REQ_WITHOUT_QUERY([^)]*)%\|%DOWNSTREAM_PEER[A-Z_]*%' <<< "$lj" | sed 's/):[0-9]*%$/)%/' | sort -u | tr '\n' ' ')"
 if [ "$ljfields" = "%REQ(:AUTHORITY)% %REQ(:METHOD)% %REQ(:PATH)% " ] \
    && [ "$(grep -c 'envoy.access_loggers.stdout' <<< "$lj")" -ge 2 ] \
    && [ "$(grep -c 'envoy.access_loggers.stdout' <<< "$lj")" = "$(grep -c 'envoy.access_loggers.file' <<< "$lj")" ] \

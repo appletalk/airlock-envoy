@@ -17,18 +17,25 @@
 #       reads the new leaves within a second, so every box that still trusts the old CA
 #       fails its TLS check from then on, until it restarts and reads the new one
 #   airlock-envoy-ca status     as root: the set (CA fingerprint, expiry, each leaf), whether it
-#                               is whole (exit 1 if not), and which certificate Envoy serves
+#                               is whole (exit 1 if not), which certificate Envoy serves, and a
+#                               key directory a killed run left in /dev/shm (exit 1)
 #   airlock-envoy-ca check      as root (airlock-envoy-ca-check.timer, daily): exit 0 fine or no
 #                               set; 1 expiring within 14 days, or Envoy's admin socket not
-#                               answering; 2 within 3 days, expired, a broken set, or Envoy
-#                               serving another certificate. Lines carry a journal priority
-#                               under systemd
+#                               answering; 2 within 3 days, expired, a broken set, Envoy
+#                               serving another certificate, or a key directory a killed run
+#                               left in /dev/shm. Lines carry a journal priority under systemd
 #
 # Files: /etc/airlock-envoy/intercept/ca.crt (0644; not secret), <host>.yaml (0640
 # root:airlock-envoy; the leaf and its key as an Envoy SDS secret named intercept-<host>).
 set -euo pipefail
 umask 077
 export LC_ALL=C
+# Commands from the system's own directories only, and openssl with no configuration file: every
+# extension a certificate gets is the one written below, whatever the distribution's openssl.cnf
+# adds. No core dump, of this shell or of an openssl child, while a key is in memory.
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export OPENSSL_CONF=/dev/null
+ulimit -c 0
 DIR=/etc/airlock-envoy/intercept
 ADMIN=/run/airlock-envoy-internal/admin.sock
 TTY=/dev/tty
@@ -44,12 +51,28 @@ own() { chown root:airlock-envoy "$@"; }   # Envoy's group reads the leaves
 # Made by this shell itself (no $(...)), its name set before it exists, after the exit trap: a
 # signal at any point leaves nothing behind. mkdir refuses a name that exists.
 make_tmp() {
-  [ "$(stat -f -c %T /dev/shm 2>/dev/null)" = tmpfs ] || die "/dev/shm is not a tmpfs: the CA key is never written to a disk"
+  [ "$(stat -f -c %T "${SHM_PREFIX%/*}" 2>/dev/null)" = tmpfs ] || die "${SHM_PREFIX%/*} is not a tmpfs: the CA key is never written to a disk"
   [ -n "${SRANDOM:-}" ] || die "needs bash 5.1 or newer (SRANDOM, for the key directory's name)"
-  printf -v tmp '/dev/shm/airlock-envoy-ca.%08x%08x' "$SRANDOM" "$SRANDOM"
+  printf -v tmp '%s.%08x%08x' "$SHM_PREFIX" "$SRANDOM" "$SRANDOM"
   mkdir -m 0700 "$tmp" || { tmp=""; die "could not make a temporary directory in /dev/shm"; }
 }
 LOCK=/run/airlock-envoy-ca.lock   # one mint or rotate at a time
+SHM_PREFIX=/dev/shm/airlock-envoy-ca   # the key directory: <prefix>.<random>
+# Key directories a run left behind (only SIGKILL, an OOM kill among them, skips the exit trap):
+# root's own directories, never a link. Nothing while a run holds the lock (its own directory is
+# no leftover).
+stray_keys() {
+  local d
+  if [ -e "$LOCK" ]; then
+    { exec {lk}< "$LOCK"; } 2>/dev/null || return 0
+    flock -n "$lk" || { exec {lk}<&-; return 0; }
+    exec {lk}<&-
+  fi
+  for d in "$SHM_PREFIX".*; do
+    [ -d "$d" ] && [ ! -L "$d" ] && [ -O "$d" ] && printf '%s\n' "$d"
+  done
+  return 0
+}
 APPLY=/usr/local/sbin/airlock-envoy-apply   # publishes the CA beside intercepting listeners' sockets
 
 # --- reading a set -------------------------------------------------------------------------
@@ -139,13 +162,22 @@ cmd_status() {
       stray) echo "stray     $DIR/$a (not part of a set; an interrupted run? remove it)" ;;
     esac
   done < <(inspect)
+  local k; while read -r k; do
+    echo "CA KEY    $k: a key directory a killed run left; it can sign certificates the boxes trust. sudo rm -rf $k (the next mint or rotate removes it too)"
+    broken=1
+  done < <(stray_keys)
   [ -z "$soonest" ] || [ "$soonest" -gt "$(now)" ] || echo "The set has EXPIRED: $ROTATE_HINT"
-  [ "$broken" = 0 ] || { echo "The set is broken: $ROTATE_HINT"; return 1; }
+  [ "$broken" = 0 ] || { echo "The set is broken, or a key is left: see above"; return 1; }
 }
 
 cmd_check() {
   need_root
-  local kind a b c _ soonest="" problems=() other=() unreachable=0
+  local kind a b c _ soonest="" problems=() other=() unreachable=0 keys
+  keys="$(stray_keys)"
+  if [ -n "$keys" ]; then
+    say 2 "a CA key directory a killed run left in memory, able to sign certificates the boxes trust: $(tr '\n' ' ' <<< "$keys")(sudo rm -rf it, or run airlock-envoy-ca rotate, which removes it)"
+    return 2
+  fi
   while read -r kind a b c _; do
     case "$kind" in
       none) say 6 "no interception CA minted: nothing to check"; return 0 ;;
@@ -281,6 +313,12 @@ cmd_mint() {
     exec 4>&2
     { exec 3<> "$TTY"; } 2>/dev/null || die "needs a terminal to step through (--dry-run shows the steps without one)"
     exec 9> "$LOCK"; flock -n 9 || die "another mint or rotate is running"
+    # A key directory an earlier run left (killed where its exit trap could not run): gone first.
+    local d; for d in "$SHM_PREFIX".*; do
+      [ -d "$d" ] && [ ! -L "$d" ] && [ -O "$d" ] || continue
+      rm -rf "$d" || die "could not remove $d, a CA key directory an earlier run left"
+      echo "Removed $d: a CA key directory an earlier run left (it was killed)." >&2
+    done
     local state; state="$(inspect)"; state=${state%%$'\n'*}
     if [ "$op" = mint ] && [ "$state" != none ]; then die "a set is installed already ($DIR): airlock-envoy-ca rotate replaces it"; fi
     if [ "$op" = rotate ] && [ "$state" = none ]; then die "no set installed yet ($DIR): airlock-envoy-ca mint"; fi
@@ -324,17 +362,19 @@ INTRO
       -addext "basicConstraints=critical,CA:TRUE,pathlen:0" \
       -addext "keyUsage=critical,keyCertSign,cRLSign" \
       -addext "extendedKeyUsage=serverAuth" \
-      -addext "subjectKeyIdentifier=hash" \
+      -addext "subjectKeyIdentifier=hash" -addext "authorityKeyIdentifier=keyid:always" \
       -addext "nameConstraints=critical${constraints},excluded;IP:0.0.0.0/0.0.0.0,excluded;IP:::/::"
   }
   step "make the CA (key and self-signed certificate)" \
     "An ECDSA P-256 key and a CA certificate for $days days: it may sign server certificates" \
     "(extended key usage serverAuth) one level deep (pathlen 0), for the hosts above only."
-  X=show ca_cmds; ask_word mint
-  if [ "$dry" = 0 ]; then X=run ca_cmds 2>"$tmp/err" || { head -5 "$tmp/err" >&2; die "making the CA failed"; }; fi
+  X=show ca_cmds
 
-  # Step 2: the leaves.
+  # Step 2: the leaves, ending when the CA does (openssl 3.4 and later; older ones take the same
+  # number of days, so a leaf outlives its CA by the seconds between the two steps).
   local -A serial=()
+  local leaf_end=(-days "$days") ca_end='<the-CA-end-date>'
+  if openssl x509 -help 2>&1 | grep -q -- '-not_after'; then leaf_end=(-not_after "$ca_end"); fi
   for h in "${HOSTS[@]}"; do
     if [ "$dry" = 1 ]; then serial[$h]='0x<random 128 bits>'; else serial[$h]="0x$(openssl rand -hex 16)"; fi
     alt+="$(ext_section "$h" "DNS:$h")"$'\n'
@@ -344,15 +384,28 @@ INTRO
       $X openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -sha256 -nodes \
         -keyout "$tmp/$h.key" -out "$tmp/$h.csr" -subj "/CN=$h" || return
       $X openssl x509 -req -sha256 -in "$tmp/$h.csr" -CA "$tmp/ca.crt" -CAkey "$tmp/ca.key" \
-        -set_serial "${serial[$h]}" -days "$days" -extfile "$tmp/leaf.ext" -extensions "$h" -out "$tmp/$h.crt" || return
+        -set_serial "${serial[$h]}" "${leaf_end[@]}" -extfile "$tmp/leaf.ext" -extensions "$h" -out "$tmp/$h.crt" || return
     done
   }
   step "a certificate per host, signed by the CA" \
     "For each host its own P-256 key, a request, and the CA's signature: the name as the only" \
-    "subject alternative name, server authentication only, a random serial. $tmp/leaf.ext holds:"
+    "subject alternative name, server authentication only, a random serial, valid until the" \
+    "CA expires. $tmp/leaf.ext holds:"
   while IFS= read -r l; do printf '      %s\n' "$l"; done <<< "${alt%$'\n'}"
-  X=show leaf_cmds; ask_enter
+  X=show leaf_cmds
+  # One confirmation for both steps, then steps 1 to 4 without a pause: the CA key exists only
+  # while they run, never across a wait for an answer.
+  printf '\n  %s\n' "Steps 1 to 4 run without a pause from here: the CA key exists only while they run."
+  ask_word mint
   if [ "$dry" = 0 ]; then
+    stepno=1
+    X=run ca_cmds 2>"$tmp/err" || { head -5 "$tmp/err" >&2; die "making the CA failed"; }
+    stepno=2
+    if [ "${leaf_end[0]}" = -not_after ]; then
+      ca_end="$(end_epoch < "$tmp/ca.crt")" || die "could not read the new CA's expiry"
+      ca_end="$(date -u -d "@$ca_end" +%Y%m%d%H%M%SZ)"
+      leaf_end=(-not_after "$ca_end")
+    fi
     printf '%s' "$alt" > "$tmp/leaf.ext"
     X=run leaf_cmds 2>"$tmp/err" || { head -5 "$tmp/err" >&2; die "signing a leaf failed"; }
   fi
@@ -446,10 +499,10 @@ INTRO
   show install -d -m 0750 "$DIR"; show chown root:airlock-envoy "$DIR"
   for h in "${HOSTS[@]}"; do
     printf '    %s\n' "new=\$(mktemp $DIR/.new.XXXXXX); write $tmp/$h.crt and $tmp/$h.key into it as the SDS secret intercept-$h"
-    show chown root:airlock-envoy "\$new"; show chmod 0640 "\$new"; show mv -f "\$new" "$DIR/$h.yaml"
+    show chown root:airlock-envoy "\$new"; show chmod 0640 "\$new"; show mv -fT "\$new" "$DIR/$h.yaml"
   done
   printf '    %s\n' "new=\$(mktemp $DIR/.new.XXXXXX); copy $tmp/ca.crt (sha256 $fp) into it"
-  show chown root:airlock-envoy "\$new"; show chmod 0644 "\$new"; show mv -f "\$new" "$DIR/ca.crt"
+  show chown root:airlock-envoy "\$new"; show chmod 0644 "\$new"; show mv -fT "\$new" "$DIR/ca.crt"
   if [ "$op" = rotate ]; then ask_word rotate; else ask_enter; fi
   if [ "$dry" = 1 ]; then echo; echo "Dry run: nothing was made or changed."; return 0; fi
   install -d -m 0750 "$DIR"; own "$DIR"
@@ -488,11 +541,11 @@ install_set() {
       printf '    private_key: { inline_string: "%s" }\n' "$(awk '{ printf "%s\\n", $0 }' "$tmp/$h.key")"
     } > "$new"
     own "$new"; chmod 0640 "$new"
-    mv -f "$new" "$DIR/$h.yaml"
+    mv -fT "$new" "$DIR/$h.yaml"
   done
   new="$(mktemp "$DIR/.new.XXXXXX")"
   cat "$tmp/ca.crt" > "$new"; own "$new"; chmod 0644 "$new"
-  mv -f "$new" "$DIR/ca.crt"
+  mv -fT "$new" "$DIR/ca.crt"
 }
 
 [ $# -gt 0 ] || { usage; exit 1; }

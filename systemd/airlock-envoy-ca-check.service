@@ -9,6 +9,8 @@ Documentation=https://github.com/appletalk/airlock-envoy
 Type=oneshot
 ExecStart=/usr/local/sbin/airlock-envoy-ca check
 UMask=0077
+# It reads the leaves' keys: never into a core dump.
+LimitCORE=0
 
 NoNewPrivileges=yes
 # DAC_OVERRIDE: Envoy's admin socket (the airlock-envoy account's, 0600) for what Envoy serves.

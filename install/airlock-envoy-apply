@@ -1884,16 +1884,17 @@ lua_checked() {  # lua_checked <render function> <access log path>
 # json_format fields one "key: value" per line. The file at <log path> always; with log-journal on, the same
 # lines to stdout too (Envoy's unit sends them to the journal, where journald itself names the
 # unit and uid). An anchor names the file entry <anchor> and the stdout one <anchor>_journal.
-# The fields each listener kind logs.
+# The fields each listener kind logs. What a box chooses (path, authority) is capped: Envoy takes
+# headers up to 60 KiB, and a line over journald's 48 KiB arrives split and unparsed.
 http_log_fields() {
   cat <<EOF
 time: "%START_TIME%"
 listener: "$1"
 user: "${CLIENT[$1]}"
 connection: "%CONNECTION_ID%"
-method: "%REQ(:METHOD)%"
-authority: "%REQ(:AUTHORITY)%"
-path: "%REQ(:PATH)%"
+method: "%REQ(:METHOD):16%"
+authority: "%REQ(:AUTHORITY):256%"
+path: "%REQ(:PATH):4096%"
 route: "%ROUTE_NAME%"
 status: "%RESPONSE_CODE%"
 flags: "%RESPONSE_FLAGS%"
@@ -1975,6 +1976,8 @@ icept_lua_file() {  # the request check: next to this script in a checkout, else
 # One intercepted request, one line: who (the listener and its user), the tunnel's connection
 # (joins the CONNECT line), what was asked (path without its query: the keys only), what the
 # check said, and what came back. Never a credential header, a cookie or a body.
+# What the box chooses is capped (Envoy takes headers up to 60 KiB): a line over journald's
+# 48 KiB would arrive split, unparsed, and its refusal would not be read as one.
 icept_log_fields() {  # icept_log_fields <listener>
   cat <<EOF
 time: "%START_TIME%"
@@ -1982,10 +1985,10 @@ listener: "$1"
 user: "${CLIENT[$1]}"
 connection: "%FILTER_STATE(airlock.connection:PLAIN)%"
 kind: intercept
-host: "%REQ(:AUTHORITY)%"
-method: "%REQ(:METHOD)%"
-path: "%DYNAMIC_METADATA(airlock.intercept:path)%"
-query_keys: "%DYNAMIC_METADATA(airlock.intercept:query_keys)%"
+host: "%REQ(:AUTHORITY):256%"
+method: "%REQ(:METHOD):16%"
+path: "%DYNAMIC_METADATA(airlock.intercept:path):1024%"
+query_keys: "%DYNAMIC_METADATA(airlock.intercept:query_keys):512%"
 route: "%ROUTE_NAME%"
 status: "%RESPONSE_CODE%"
 flags: "%RESPONSE_FLAGS%"
@@ -1993,11 +1996,11 @@ details: "%RESPONSE_CODE_DETAILS%"
 refused: "%DYNAMIC_METADATA(airlock.intercept:refused)%"
 refused_type: "%DYNAMIC_METADATA(airlock.intercept:refused_type)%"
 would_refuse: "%DYNAMIC_METADATA(airlock.intercept:would_refuse)%"
-exempt: "%DYNAMIC_METADATA(airlock.intercept:exempt)%"
+exempt: "%DYNAMIC_METADATA(airlock.intercept:exempt):512%"
 model: "%DYNAMIC_METADATA(airlock.intercept:model):64%"
 stream: "%DYNAMIC_METADATA(airlock.intercept:stream)%"
 tool_count: "%DYNAMIC_METADATA(airlock.intercept:tool_count)%"
-typed_tools: "%DYNAMIC_METADATA(airlock.intercept:typed_tools)%"
+typed_tools: "%DYNAMIC_METADATA(airlock.intercept:typed_tools):1024%"
 input_tokens: "%DYNAMIC_METADATA(airlock.intercept:input_tokens)%"
 output_tokens: "%DYNAMIC_METADATA(airlock.intercept:output_tokens)%"
 cache_read_tokens: "%DYNAMIC_METADATA(airlock.intercept:cache_read_input_tokens)%"
@@ -2021,8 +2024,9 @@ log_type: "%ACCESS_LOG_TYPE%"
 EOF
 }
 # The filters of an intercepting listener, the same on each (YAML anchor after the first): the
-# request check (which also notes the model and stream for the log), the answers unpacked toward the box
-# (so the usage can be read; the request and the internet leg untouched), the router.
+# rewrite headers stripped, the request check (which also notes the model and stream for the
+# log), the answers unpacked toward the box (so the usage can be read; the request and the
+# internet leg untouched), the router.
 icept_filters() {  # icept_filters <first: 1 or 0>
   if [ "$1" = 0 ]; then echo "          http_filters: *icept_filters"; return; fi
   local f; f="$(icept_lua_file)"
@@ -2031,6 +2035,17 @@ icept_filters() {  # icept_filters <first: 1 or 0>
           http_filters: &icept_filters
           # (No json_to_metadata: it parses the whole body in memory, unbounded, before the check
           # runs. The check reads the model and stream for the log itself.)
+          # Headers that could make the host act on another path or method than the one the
+          # check read (method overrides, rewrite and forwarding headers): the plain-HTTP
+          # routes strip the same. Claude Code sends none of them. Before the check.
+          - name: strip-rewrite-headers
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation
+              mutations:
+                request_mutations:
+                - remove_on_match: { key_matcher: { prefix: "x-forwarded-", ignore_case: true } }
+                - remove_on_match: { key_matcher: { safe_regex: { regex: "(?i)forwarded|x-original-url|x-rewrite-url|x-original-method" } } }
+                - remove_on_match: { key_matcher: { safe_regex: { regex: "(?i)x-http-method|x-http-method-override|x-method-override" } } }
           - name: anthropic-intercept
             typed_config:
               "@type": type.googleapis.com/envoy.extensions.filters.http.lua.v3.Lua
@@ -2076,12 +2091,23 @@ EOF
 # host's certificate from airlock-envoy-ca (an SDS file: a rotation is read within a second, no
 # restart), reads each request, and sends what passes on to the real host. Its own listener per
 # box listener, so its log lines and its rules are that listener's.
-# platform.claude.com's filters: the check (paths only: its bodies, the OAuth exchange, are never
-# read) and the router. Nothing reads the body for the log.
+# platform.claude.com's filters: the rewrite headers stripped, the check (paths only: its
+# bodies, the OAuth exchange, are never read) and the router. Nothing reads the body for the log.
 icept_platform_filters() {  # icept_platform_filters <first: 1 or 0>
   if [ "$1" = 0 ]; then echo "          http_filters: *icept_platform_filters"; return; fi
   cat <<'EOF'
           http_filters: &icept_platform_filters
+          # Headers that could make the host act on another path or method than the one the
+          # check read (method overrides, rewrite and forwarding headers): the plain-HTTP
+          # routes strip the same. Claude Code sends none of them. Before the check.
+          - name: strip-rewrite-headers
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation
+              mutations:
+                request_mutations:
+                - remove_on_match: { key_matcher: { prefix: "x-forwarded-", ignore_case: true } }
+                - remove_on_match: { key_matcher: { safe_regex: { regex: "(?i)forwarded|x-original-url|x-rewrite-url|x-original-method" } } }
+                - remove_on_match: { key_matcher: { safe_regex: { regex: "(?i)x-http-method|x-http-method-override|x-method-override" } } }
           - name: anthropic-intercept
             typed_config:
               "@type": type.googleapis.com/envoy.extensions.filters.http.lua.v3.Lua

@@ -4,7 +4,7 @@
 Usage: upstream.py <cert> <key> <port-file> <count-file>
 Listens on an ephemeral loopback port over TLS (the port goes to <port-file>), HTTP/1.1:
 - GET  /v1/models          200 JSON: whether an authorization header arrived (never its value),
-                           and the Host it was sent
+                           the Host it was sent, and which rewrite headers arrived (names)
 - POST /v1/messages        stream true: Server-Sent Events, a second between the first event and
                            the rest (a test sees whether the proxy holds the stream back),
                            gzip-encoded when the client accepts gzip (as the real API answers);
@@ -43,6 +43,13 @@ class H(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
+    REWRITE = ("x-http-method-override", "x-http-method", "x-method-override", "x-original-url",
+               "x-rewrite-url", "x-original-method", "x-forwarded-host", "x-forwarded-for", "forwarded")
+
+    def rewrite_headers(self):
+        """The method-override, rewrite and forwarding headers that arrived (names only)."""
+        return sorted(h for h in self.REWRITE if h in self.headers)
+
     def body(self):
         n = int(self.headers.get("content-length") or 0)
         return self.rfile.read(n) if n else b""
@@ -67,7 +74,8 @@ class H(BaseHTTPRequestHandler):
         if self.path.split("?")[0] == "/v1/models":
             self.send_json({"data": [], "saw_authorization": "authorization" in self.headers,
                             "host": self.headers.get("host"),
-                            "accept_encoding": self.headers.get("accept-encoding")})
+                            "accept_encoding": self.headers.get("accept-encoding"),
+                            "rewrite_headers": self.rewrite_headers()})
         elif self.path.split("?")[0] == "/v1/big":
             self.send_response(200)
             self.send_header("content-type", "application/octet-stream")
@@ -135,7 +143,8 @@ class H(BaseHTTPRequestHandler):
                 self.send_json({"type": "message", "model": req.get("model"),
                                 "usage": dict(usage0, output_tokens=5), "got_bytes": len(raw)})
         elif self.path == "/v1/oauth/token":
-            self.send_json({"access_token": "fake-access", "token_type": "bearer"})
+            self.send_json({"access_token": "fake-access", "token_type": "bearer",
+                            "rewrite_headers": self.rewrite_headers()})
         else:
             self.send_json({"error": "not here"}, 404)
 

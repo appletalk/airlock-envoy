@@ -38,7 +38,7 @@ sed -e "s#^DIR=/etc/airlock-envoy/intercept\$#DIR=$D#" \
     -e "s#^LOCK=/run/airlock-envoy-ca.lock #LOCK=$work/lock #" \
     -e "s#^APPLY=/usr/local/sbin/airlock-envoy-apply #APPLY=$work/apply-stub #" \
     -e "s#^  installing=1\$#  ls -A \"\$tmp\" > $work/at-install; stat -c '%a %n' \"\$tmp\" \"\$tmp\"/* > $work/at-install.modes; installing=1#" \
-    -e 's#^    mv -f "$new" "$DIR/$h.yaml"$#    [ "$h" != "${FAIL_MV:-}" ] || false\n&#' \
+    -e 's#^    mv -fT "$new" "$DIR/$h.yaml"$#    [ "$h" != "${FAIL_MV:-}" ] || false\n&#' \
     -e 's#^  installing=2$#&; [ -z "${KILL_AFTER_INSTALL:-}" ] || kill -TERM $$; [ -z "${FAIL_AFTER_INSTALL:-}" ] || false#' \
     -e 's#^    new="$(mktemp "$DIR/.new.XXXXXX")"$#&; k=$((${k:-0} + 1)); [ -z "${KILL_MID_INSTALL:-}" ] || [ "$k" != 2 ] || kill -TERM $$#' \
     install/airlock-envoy-ca > "$work/ca"
@@ -75,7 +75,7 @@ rm -f "$work/answers"
 out="$(ca mint 2>&1)"; rc=$?
 [ "$rc" != 0 ] && [[ "$out" == *"needs a terminal"* ]] && [ -z "$(ls -A "$D" 2>/dev/null)" ] \
   && ok "mint without a terminal: refused, nothing made" || fail "mint without a terminal (rc $rc): $out"
-for a in '\n' 'yes\n' '' 'mint\nx\n' 'mint\n' 'mint\n\nyes\n' 'mint\n\n' ' mint\n' 'mint \n' 'mint\n \n' 'mint\n\t\n' 'mint\n\n \n'; do
+for a in '\n' 'yes\n' '' 'mint\nx\n' 'mint\n' ' mint\n' 'mint \n' 'mint\n \n' 'mint\n\t\n' 'mint\nmint\n'; do
   answer "$a"
   out="$(ca mint 2>&1)"; rc=$?
   [ "$rc" != 0 ] && [[ "$out" == *"at step"*"nothing was installed"* ]] && [ -z "$(ls -A "$D" 2>/dev/null)" ] \
@@ -88,7 +88,7 @@ answer 'mint\n\n\n'
 out="$(ca mint 2>&1)"; rc=$?
 [ "$rc" = 0 ] && [[ "$out" == *"Installed: CA sha256 "* ]] && [[ "$out" == *"the 5 probes (DNS:probe.invalid DNS:probe.api.anthropic.com IP:127.0.0.1 URI:https://probe.example/ email:probe@probe.example) fail on the name constraint"* ]] \
   && [ "$(states "$out")" = 0 ] && [[ "$out" != *"failed"* ]] \
-  && ok "mint answered mint, Enter, Enter: installed, no state line" || fail "mint (rc $rc): $out"
+  && ok "mint answered mint, Enter: installed, no state line" || fail "mint (rc $rc): $out"
 [ "$(shm_dirs)" = "$before" ] && ok "no temporary directory left" || fail "temporary directories left: $(shm_dirs)"
 [ "$(cat "$work/apply-calls" 2>/dev/null)" = "--publish-ca" ] && ok "after the install: airlock-envoy-apply --publish-ca, once" || fail "publish call: $(cat "$work/apply-calls" 2>/dev/null)"
 ! grep -qE '^(ca|probe-[a-z]+)\.key$' "$work/at-install" && grep -q '^ca.crt$' "$work/at-install" && grep -q '^api.anthropic.com.key$' "$work/at-install" \
@@ -124,6 +124,18 @@ done
 end_ca="$(date -d "$(openssl x509 -noout -enddate -in "$D/ca.crt" | cut -d= -f2)" +%s)"
 d=$(( (end_ca - $(date +%s)) / 86400 ))
 [ "$d" = 89 ] || [ "$d" = 90 ] && ok "valid 90 days" || fail "valid $d days"
+if openssl x509 -help 2>&1 | grep -q -- '-not_after'; then
+  for h in api.anthropic.com platform.claude.com; do
+    [ "$(leaf "$h" | openssl x509 -noout -enddate)" = "$(openssl x509 -noout -enddate -in "$D/ca.crt")" ] \
+      && ok "$h: ends when the CA does, not after" || fail "$h ends $(leaf "$h" | openssl x509 -noout -enddate), the CA $(openssl x509 -noout -enddate -in "$D/ca.crt")"
+  done
+else echo "skip the leaves' end date: this openssl has no -not_after (before 3.4)"; fi
+[ "$(openssl x509 -noout -ext authorityKeyIdentifier -in "$D/ca.crt" | grep -c keyid)" -ge 1 ] || [ "$(openssl x509 -noout -text -in "$D/ca.crt" | grep -c 'Authority Key Identifier')" = 1 ] \
+  && [ "$(openssl x509 -noout -text -in "$D/ca.crt" | grep -c '^ *X509v3 ')" = 7 ] \
+  && ok "CA: exactly the extensions the tool names (AKI among them), none from a system openssl.cnf" || fail "CA extensions: $(openssl x509 -noout -text -in "$D/ca.crt" | grep '^ *X509v3 ' | tr -s ' ' | tr '\n' '|')"
+grep -qx 'ulimit -c 0' install/airlock-envoy-ca && grep -qx 'export OPENSSL_CONF=/dev/null' install/airlock-envoy-ca \
+  && grep -qx 'LimitCORE=0' systemd/airlock-envoy-ca-check.service \
+  && ok "no core dumps (the tool, its openssl children, the check unit); no system openssl.cnf" || fail "core dump / openssl.cnf guards missing"
 fp1="$(openssl x509 -noout -fingerprint -sha256 -in "$D/ca.crt")"
 out="$(ca status 2>&1)"
 [[ "$out" == *"${fp1#*=}"* ]] && [[ "$out" == *"leaf      api.anthropic.com"*"serial"* ]] && [[ "$out" != *BROKEN* ]] && [[ "$out" != *PRIVATE* ]] \
@@ -136,7 +148,7 @@ out="$(ca mint 2>&1)"; rc=$?
   && ok "mint over an installed set: refused, unchanged" || fail "second mint (rc $rc): $out"
 
 exec 8> "$work/lock"; flock -n 8
-answer 'mint\n\nrotate\n'; out="$(ca rotate 2>&1)"; rc=$?
+answer 'mint\nrotate\n'; out="$(ca rotate 2>&1)"; rc=$?
 exec 8>&-
 [ "$rc" != 0 ] && [[ "$out" == *"another mint or rotate is running"* ]] && [ "$(openssl x509 -noout -fingerprint -sha256 -in "$D/ca.crt")" = "$fp1" ] \
   && ok "rotate while another run holds the lock: refused, unchanged" || fail "lock (rc $rc): $out"
@@ -173,15 +185,27 @@ rm -f "$work/clock"
 
 # --- rotate -----------------------------------------------------------------------------------
 cp -a "$D" "$work/set1"
-answer 'mint\n\nyes\n'
+answer 'mint\nyes\n'
 out="$(ca rotate 2>&1)"; rc=$?
 [ "$rc" != 0 ] && [[ "$out" == *"the installed set is unchanged"* ]] && diff -r "$D" "$work/set1" >/dev/null \
   && ok "rotate answered 'yes' at the install: stopped, the set unchanged" || fail "rotate stop (rc $rc): $out"
 answer 'mint\n\n\n'
 out="$(ca rotate 2>&1)"; rc=$?
 [ "$rc" != 0 ] && diff -r "$D" "$work/set1" >/dev/null && ok "rotate answered Enter at the install (needs the word): stopped" || fail "rotate Enter (rc $rc): $out"
-answer 'mint\n\nrotate\n'
+# A key directory a killed run left (SIGKILL skips every trap): status and check report it, the
+# next run removes it first. Not reported while a run holds the lock (its own directory).
+stray=/dev/shm/airlock-envoy-ca.00000000teststray
+mkdir -m 0700 "$stray" && : > "$stray/ca.key"
+out="$(ca status 2>&1)"; src=$?; c="$(ca check 2>&1)"; rc=$?
+[[ "$out" == *"CA KEY    $stray"* ]] && [ "$src" = 1 ] && [[ "$c" == *"killed run left in memory"*"$stray"* ]] && [ "$rc" = 2 ] \
+  && ok "a key directory a killed run left: status names it (exit 1), check exit 2" || fail "stray key (status $src, check $rc): $out / $c"
+exec 8> "$work/lock"; flock -n 8
+c="$(ca check 2>&1)"; rc=$?
+exec 8>&-
+[ "$rc" = 0 ] && [[ "$c" != *"$stray"* ]] && ok "the same while a run holds the lock: not reported (it may be that run's)" || fail "stray under the lock (rc $rc): $c"
+answer 'mint\nrotate\n'
 out="$(APPLY_FAILS=1 bash "$work/ca" rotate --days 30 2>&1)"; rc=$?
+[ ! -e "$stray" ] && [[ "$out" == *"Removed $stray"* ]] && ok "the next rotate removes it first and says so" || { fail "stray key not swept: $out"; rm -rf "$stray"; }
 fp2="$(openssl x509 -noout -fingerprint -sha256 -in "$D/ca.crt")"
 [ "$rc" = 0 ] && [ "$fp2" != "$fp1" ] && [[ "$out" == *"Next: restart the boxes"* ]] \
   && ! leaf api.anthropic.com | openssl verify -CAfile "$work/set1/ca.crt" >/dev/null 2>&1 \
@@ -190,7 +214,7 @@ fp2="$(openssl x509 -noout -fingerprint -sha256 -in "$D/ca.crt")"
 out="$(ca check 2>&1)"; rc=$?
 [ "$rc" = 0 ] && [[ "$out" == *"(29 days)"* || "$out" == *"(30 days)"* ]] && ok "check after rotate: 30 days" || fail "check after rotate (rc $rc): $out"
 rm -f "$D"/*; out="$(ca rotate --dry-run 2>&1)"; rc=$?
-answer 'mint\n\nrotate\n'; out="$(ca rotate 2>&1)"; rc=$?
+answer 'mint\nrotate\n'; out="$(ca rotate 2>&1)"; rc=$?
 [ "$rc" != 0 ] && [[ "$out" == *"no set installed yet"* ]] && ok "rotate with no set: refused (mint)" || fail "rotate with no set (rc $rc): $out"
 out="$(ca check 2>&1)"; rc=$?
 [ "$rc" = 0 ] && [[ "$out" == *"no interception CA minted"* ]] && ok "check with no set: exit 0, says so" || fail "check no set (rc $rc): $out"
@@ -222,7 +246,7 @@ rm -rf "$work/old"
 
 # --- a run killed during the install ---------------------------------------------------------------
 cp -a "$work/set1/." "$D/"
-answer 'mint\n\nrotate\n'; out="$(KILL_MID_INSTALL=1 bash "$work/ca" rotate 2>&1)"; rc=$?
+answer 'mint\nrotate\n'; out="$(KILL_MID_INSTALL=1 bash "$work/ca" rotate 2>&1)"; rc=$?
 s="$(ca status 2>&1)"
 [ "$rc" != 0 ] && [[ "$out" == *"interrupted during the install"*"run airlock-envoy-ca rotate"* ]] && [ "$(states "$out")" = 1 ] && [[ "$s" == *BROKEN* ]] \
   && [ -z "$(find "$D" -name '.new.*')" ] && [ "$(shm_dirs)" = "$before" ] \
@@ -230,7 +254,7 @@ s="$(ca status 2>&1)"
 
 # --- a signal once the new set is in place, and one at a prompt ---------------------------------
 cp -a "$work/set1/." "$D/"
-answer 'mint\n\nrotate\n'; out="$(KILL_AFTER_INSTALL=1 bash "$work/ca" rotate 2>&1)"; rc=$?
+answer 'mint\nrotate\n'; out="$(KILL_AFTER_INSTALL=1 bash "$work/ca" rotate 2>&1)"; rc=$?
 [ "$rc" != 0 ] && [[ "$out" == *"interrupted after the install: the new set is in place"* ]] && [ "$(states "$out")" = 1 ] && [[ "$out" != *"unchanged"* ]] \
   && [ "$(openssl x509 -noout -fingerprint -sha256 -in "$D/ca.crt")" != "$fp1" ] && ca check >/dev/null 2>&1 \
   && ok "SIGTERM once the set is installed: says the new set is in place (it is, and whole)" || fail "signal after install (rc $rc): $out"
@@ -242,9 +266,9 @@ for _ in $(seq 100); do grep -q 'Type "mint"' "$work/prompt.out" && break; sleep
 kill -TERM "$pid"; wait "$pid"; rc=$?
 exec 7>&-; rm -f "$work/answers"
 out="$(cat "$work/prompt.out")"
-[ "$rc" != 0 ] && [[ "$out" == *"interrupted at step 1: nothing was installed; the installed set is unchanged"* ]] \
+[ "$rc" != 0 ] && [[ "$out" == *"interrupted at step 2: nothing was installed; the installed set is unchanged"* ]] \
   && [ "$(openssl x509 -noout -fingerprint -sha256 -in "$D/ca.crt")" = "$fp1" ] && [ "$(shm_dirs)" = "$before" ] \
-  && ok "SIGTERM at a prompt: interrupted at step 1, unchanged, no key left" || fail "signal at a prompt (rc $rc): $out"
+  && ok "SIGTERM at a prompt: interrupted at step 2, unchanged, no key left" || fail "signal at a prompt (rc $rc): $out"
 
 sed 's#^run() { "$@"; }#run() { [ -z "${SLOW_RUN:-}" ] || sleep 30 9>\&-; "$@"; }#' "$work/ca" > "$work/ca-slow"
 answer 'mint\n'; setsid env SLOW_RUN=1 bash "$work/ca-slow" rotate > "$work/slow.out" 2>&1 & pid=$!
@@ -260,8 +284,9 @@ grep -q 'SLOW_RUN' "$work/ca-slow" && [ "$rc" != 0 ] && [[ "$out" == *"interrupt
 sed -e 's#^run() { "$@"; }#run() { [ -z "${FAIL_RUN:-}" ] || return 1; "$@"; }#' \
     -e 's#^  \[ -z "$tmp" \] || \[ ! -O "$tmp" \] || rm -rf "$tmp"$#  [ -z "${SLOW_END:-}" ] || sleep 2 9>\&-\n&#' \
     -e 's#^    make_tmp$#&; [ -z "${SLOW_TMP:-}" ] || sleep 2 9>\&-#' \
+    -e 's#^    stepno=2$#&; [ -z "${SLOW_KEY:-}" ] || { echo key-made >\&2; sleep 5 9>\&- \& wait $!; }#' \
     -e 's#^  said=1$#  [ -z "${SLOW_STOP:-}" ] || sleep 2 9>\&-\n&#' "$work/ca" > "$work/ca-ends"
-[ "$(grep -c 'FAIL_RUN\|SLOW_END\|SLOW_TMP\|SLOW_STOP' "$work/ca-ends")" = 4 ] && ok "the exit-path test copy took its hooks" || fail "the exit-path hooks didn't take"
+[ "$(grep -c 'FAIL_RUN\|SLOW_END\|SLOW_TMP\|SLOW_STOP\|SLOW_KEY' "$work/ca-ends")" = 5 ] && ok "the exit-path test copy took its hooks" || fail "the exit-path hooks didn't take"
 answer 'mint\n'; out="$(FAIL_RUN=1 bash "$work/ca-ends" rotate 2>&1)"; rc=$?
 [ "$rc" != 0 ] && [[ "$out" == *"making the CA failed"* ]] && [[ "$out" == *"failed at step 1: nothing was installed; the installed set is unchanged"* ]] \
   && [ "$(states "$out")" = 1 ] && [ "$(shm_dirs)" = "$before" ] \
@@ -283,16 +308,16 @@ reap() {
   kill -0 "$1" 2>/dev/null && { kill -KILL "$1"; wait "$1" 2>/dev/null; return 99; }
   wait "$1"
 }
-at_prompt() {  # at_prompt <out file> [STEP2] <env...>: a run waiting at its first prompt, or with
-               # STEP2 at the second (the CA key exists there); sets pid
+at_prompt() {  # at_prompt <out file> [KEY] <env...>: a run waiting at its first prompt, or with
+               # KEY one answered and held just after the CA key is made; sets pid
   rm -f "$work/answers"; mkfifo "$work/answers"; exec 7<> "$work/answers"
-  : > "$1"; local f=$1 step2=0; shift
-  [ "${1:-}" != STEP2 ] || { step2=1; shift; }
+  : > "$1"; local f=$1 key=0; shift
+  [ "${1:-}" != KEY ] || { key=1; shift; set -- SLOW_KEY=1 "$@"; }
   "${DFL[@]}" env "$@" bash "$work/ca-ends" rotate > "$f" 2>&1 & pid=$!
   for _ in $(seq 100); do grep -q 'Type "mint"' "$f" && break; sleep 0.05; done
-  [ "$step2" = 1 ] || return 0
+  [ "$key" = 1 ] || return 0
   printf 'mint\n' >&7
-  for _ in $(seq 100); do grep -q 'Enter to continue' "$f" && break; sleep 0.05; done
+  for _ in $(seq 100); do grep -q 'key-made' "$f" && break; sleep 0.05; done
 }
 at_prompt "$work/twice.out" SLOW_END=1
 kill -TERM "$pid"; sleep 1; kill -TERM "$pid" 2>/dev/null; wait "$pid"; rc=$?
@@ -332,9 +357,14 @@ answer 'mint\n'; out="$(FAIL_RUN=1 bash "$work/ca-ends" rotate 2>&1)"; rc=$?
 chmod 0750 "$D"; rm -f "$D/.new.stale"
 [ "$rc" != 0 ] && [ "$(states "$out")" = 1 ] && [ "$(shm_dirs)" = "$before" ] \
   && ok "the target directory read-only: the exit trap still gives its state line" || fail "read-only target (rc $rc): $out"
-# Signals bash has no default trap for, at the second prompt, where the CA key exists.
+at_prompt "$work/nokey.out"
+keys="$(for d in $(shm_dirs); do find "$d" -name '*.key'; done)"
+kill -TERM "$pid"; wait "$pid"; exec 7>&-; rm -f "$work/answers"
+[ -z "$keys" ] && grep -q 'Steps 1 to 4 run without a pause' "$work/nokey.out" \
+  && ok "at the confirmation no key exists yet: steps 1 to 4 then run without a pause" || fail "a key at the prompt: $keys"
+# Signals bash has no default trap for, while the CA key exists.
 for sig in USR1 ALRM PROF IO PWR STKFLT RTMIN RTMIN+3 RTMAX; do
-  at_prompt "$work/exotic.out" STEP2
+  at_prompt "$work/exotic.out" KEY
   kill "-$sig" "$pid"; reap "$pid"; rc=$?
   exec 7>&-; rm -f "$work/answers"; out="$(cat "$work/exotic.out")"
   [ "$rc" != 0 ] && [[ "$out" == *"interrupted at step 2: nothing was installed"* ]] && [ "$(states "$out")" = 1 ] && [ "$(shm_dirs)" = "$before" ] \
@@ -344,12 +374,12 @@ done
 # shell): the signal, answered like any other. PIPE ignored when the run began (a systemd service by
 # default, some CI runners and other parents that ignore it and pass that on; this suite may itself
 # run under one: so each case sets it, neither inherits it): bash can't trap it, the write fails instead and the run ends as an error.
-answer 'mint\n\nrotate\n'; "${DFL[@]}" bash "$work/ca-ends" rotate 2> "$work/pipe.err" | head -c 1 > /dev/null; rc=${PIPESTATUS[0]}
+answer 'mint\nrotate\n'; "${DFL[@]}" bash "$work/ca-ends" rotate 2> "$work/pipe.err" | head -c 1 > /dev/null; rc=${PIPESTATUS[0]}
 out="$(cat "$work/pipe.err")"
 [ "$rc" != 0 ] && [ "$(states "$out")" = 1 ] && [[ "$out" == *"interrupted at step"*"nothing was installed"* ]] && [ "$(shm_dirs)" = "$before" ] \
   && [ "$(openssl x509 -noout -fingerprint -sha256 -in "$D/ca.crt")" = "$fp1" ] \
   && ok "stdout a pipe closed early (SIGPIPE): one state line on stderr, unchanged, no key left" || fail "SIGPIPE (rc $rc): $out"
-answer 'mint\n\nrotate\n'; "${IGN_PIPE[@]}" bash "$work/ca-ends" rotate 2> "$work/pipe.err" | head -c 1 > /dev/null; rc=${PIPESTATUS[0]}
+answer 'mint\nrotate\n'; "${IGN_PIPE[@]}" bash "$work/ca-ends" rotate 2> "$work/pipe.err" | head -c 1 > /dev/null; rc=${PIPESTATUS[0]}
 out="$(cat "$work/pipe.err")"
 [ "$rc" != 0 ] && [ "$(states "$out")" = 1 ] && [[ "$out" == *"failed at step"*"nothing was installed"* ]] && [ "$(shm_dirs)" = "$before" ] \
   && [ "$(openssl x509 -noout -fingerprint -sha256 -in "$D/ca.crt")" = "$fp1" ] \
@@ -363,7 +393,7 @@ ca status >/dev/null 2>&1; src=$?
 [[ "$out" == *"platform.claude.com"*"BROKEN: missing"* ]] && [[ "$out" == *"The set is broken"* ]] && [ "$rc" = 2 ] && [ "$src" = 1 ] && [[ "$c" == *"broken"* ]] \
   && ok "a leaf missing: status BROKEN (exit 1), check exit 2" || fail "leaf missing (rc $rc): $out / $c"
 cp -a "$work/set1/." "$D/"
-answer 'mint\n\nrotate\n'; ca rotate >/dev/null 2>&1; cp "$work/set1/ca.crt" "$D/ca.crt"
+answer 'mint\nrotate\n'; ca rotate >/dev/null 2>&1; cp "$work/set1/ca.crt" "$D/ca.crt"
 out="$(ca status 2>&1)"; c="$(ca check 2>&1)"; rc=$?
 [[ "$out" == *"BROKEN: not-issued-by-ca.crt"* ]] && [ "$rc" = 2 ] && ok "leaves of one CA, ca.crt of another (a rotate killed midway): broken, exit 2" || fail "mixed set (rc $rc): $out"
 cp -a "$work/set1/." "$D/"
@@ -389,13 +419,18 @@ out="$(ca status 2>&1)"
 rm -f "$D/.new.Zz9"; cp -a "$work/set1/." "$D/"
 out="$(ca mint --dry-run 2>&1)"
 [[ "$out" == *"a real mint would refuse"* ]] && ok "mint --dry-run over a set: says a real mint would refuse" || fail "dry run over a set: $out"
-answer 'mint\n\nrotate\n'; out="$(FAIL_MV=platform.claude.com bash "$work/ca" rotate 2>&1)"; rc=$?
+answer 'mint\nrotate\n'; out="$(FAIL_MV=platform.claude.com bash "$work/ca" rotate 2>&1)"; rc=$?
 s="$(ca status 2>&1)"
 [ "$rc" != 0 ] && [[ "$out" == *"failed during the install: the set may be part old, part new"*"run airlock-envoy-ca rotate"* ]] && [ "$(states "$out")" = 1 ] && [[ "$s" == *BROKEN* ]] \
   && [ -z "$(find "$D" -name '.new.*')" ] && [ "$(shm_dirs)" = "$before" ] \
   && ok "a rename failing mid-install: says the set may be mixed, once; no .new file or key left" || fail "failed install (rc $rc): $out / $s"
+cp -a "$work/set1/." "$D/"; rm "$D/platform.claude.com.yaml"; mkdir "$D/platform.claude.com.yaml"
+answer 'mint\nrotate\n'; out="$(bash "$work/ca" rotate 2>&1)"; rc=$?
+[ "$rc" != 0 ] && [[ "$out" == *"failed during the install"* ]] && [ -d "$D/platform.claude.com.yaml" ] && [ -z "$(ls -A "$D/platform.claude.com.yaml")" ] \
+  && ok "a directory in a leaf's place: the install fails (mv -T), nothing moved into it" || fail "directory target (rc $rc): $out / $(ls -A "$D/platform.claude.com.yaml")"
+rmdir "$D/platform.claude.com.yaml"
 cp -a "$work/set1/." "$D/"
-answer 'mint\n\nrotate\n'; out="$(FAIL_AFTER_INSTALL=1 bash "$work/ca" rotate 2>&1)"; rc=$?
+answer 'mint\nrotate\n'; out="$(FAIL_AFTER_INSTALL=1 bash "$work/ca" rotate 2>&1)"; rc=$?
 [ "$rc" != 0 ] && [[ "$out" == *"failed after the install: the new set is in place"* ]] && [ "$(states "$out")" = 1 ] \
   && [ "$(openssl x509 -noout -fingerprint -sha256 -in "$D/ca.crt")" != "$fp1" ] && ca check >/dev/null 2>&1 \
   && ok "an error once the set is in place: says it is in place, once" || fail "error after install (rc $rc): $out"
@@ -439,7 +474,7 @@ for d in "$work" "$repo"; do
 done
 if [ -n "$notshm" ]; then
   guard "a /dev/shm that is not a tmpfs (a plain directory)" \
-    "s#%T /dev/shm 2>#%T $notshm 2>#; s#'/dev/shm/airlock-envoy-ca.#'$notshm/airlock-envoy-ca.#" "is not a tmpfs"
+    "s#^SHM_PREFIX=/dev/shm/#SHM_PREFIX=$notshm/#" "is not a tmpfs"
   rm -rf "$notshm"
 else
   echo "skip the tmpfs guard: no directory here that isn't a tmpfs"
@@ -544,7 +579,7 @@ if start_envoy "$D"; then
   ca check >/dev/null 2>&1 && ok "check with Envoy serving the set: exit 0" || fail "check with Envoy serving"
 
   old_api="$(serial api.anthropic.com)"
-  answer 'mint\n\nrotate\n'; ca rotate >/dev/null 2>&1 || fail "rotate with Envoy running"
+  answer 'mint\nrotate\n'; ca rotate >/dev/null 2>&1 || fail "rotate with Envoy running"
   new_api="$(serial api.anthropic.com)"
   r=""; for _ in $(seq 50); do r="$(node_get api.anthropic.com "$D/ca.crt")"; [ "$r" = "200 ok api.anthropic.com $new_api" ] && break; sleep 0.1; done
   [ "$r" = "200 ok api.anthropic.com $new_api" ] && [ "$new_api" != "$old_api" ] \
@@ -557,7 +592,7 @@ if start_envoy "$D"; then
   # Envoy reading a copy that falls behind: status and check notice.
   cp -a "$D/." "$work/served/"
   start_envoy "$work/served" || fail "Envoy on the copy"
-  answer 'mint\n\nrotate\n'; ca rotate >/dev/null 2>&1
+  answer 'mint\nrotate\n'; ca rotate >/dev/null 2>&1
   out="$(ca status 2>&1)"; c="$(ca check 2>&1)"; rc=$?
   [[ "$out" == *"serves ANOTHER certificate"* ]] && [ "$rc" = 2 ] && [[ "$c" == *"Envoy serves another certificate"* ]] \
     && ok "Envoy serving an older set: status says so, check exit 2" || fail "stale Envoy (rc $rc): $out / $c"
