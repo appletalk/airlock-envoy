@@ -66,6 +66,12 @@ is given.
 - **Unreadable means locked.** The expiry locks on a state it can't read (missing, damaged, a
   deadline that isn't a number), and `lock` locks every file in the tmpfs, including one whose
   metadata is gone.
+- **Locking needs no room.** A full `/run` (a host process can fill it; a box can't) must not
+  keep a secret live. Each unlock writes, before each secret, that credential's locked file
+  beside it (`.locked-<name>.yaml`); locking renames it into place, which needs no space. If a
+  secret still can't be locked, `lock` and the expiry stop Envoy, so nothing sends it, and
+  Envoy's start runs `boot-check` after `boot`: it refuses to start while a secret is in place
+  with no unlock in force (boot's own failures don't stop the start; this one does).
 
 ## Operator flow
 

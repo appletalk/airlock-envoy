@@ -51,7 +51,8 @@
 #                                     systemctl restart airlock-envoy
 #
 # Run by the tool and its units, as root: entries (what unlock may read), receive (install
-# what unlock read), receive-migrate, expire (the expiry timer), boot (before Envoy starts).
+# what unlock read), receive-migrate, expire (the expiry timer), boot (before Envoy starts),
+# boot-check (after boot: Envoy doesn't start while a secret is live past its unlock).
 set -euo pipefail
 umask 077
 export LC_ALL=C
@@ -191,8 +192,9 @@ esac
 [ "$cmd" != ca ] || [ -d "$CA_DIR" ] || die "$CA_DIR does not exist: run install/install-service.sh from this version first"
 grp="$(stat -c %G "$DIR")"
 
-# write <dir> <name> <header value> <format label>: an SDS file, swapped in atomically (Envoy
-# watches the directory and takes the new file on the rename).
+# write <dir> <name> <header value> <format label> [<file name>]: an SDS file (the secret <name>,
+# in <dir>/<file name, default name>.yaml), swapped in atomically (Envoy watches the directory
+# and takes the new file on the rename).
 write() {
   local tmp
   tmp="$(mktemp "$1/.new.XXXXXX")"
@@ -204,7 +206,7 @@ write() {
     printf '  name: "%s"\n  generic_secret: { secret: { inline_string: "%s" } }\n' "$2" "$3"
   } > "$tmp"
   chown "root:$grp" "$tmp"; chmod 0640 "$tmp"
-  mv -f "$tmp" "$1/$2.yaml"
+  mv -f "$tmp" "$1/${5:-$2}.yaml"
   trap - EXIT
 }
 
@@ -300,17 +302,51 @@ write_state() {  # write_state locked | unlocked <unlocked at> <deadline> <boot 
   } > "$tmp"
   chmod 0644 "$tmp"; mv -f "$tmp" "$STATE"
 }
-lock_all() {  # lock_all [nowait]: nowait from boot (Envoy's start must not wait on a mint run)
-  local n f
-  run_dirs
-  for n in $(pass_names); do write "$SEC" "$n" "$LOCKED $n" locked; done
-  # And any other file there (a credential whose metadata went), so nothing stays unlocked.
+# Locking must work when /run is full (a write can fail; a box can't fill it, but a host
+# process can). Each unlock writes, next to each secret and before it, the same credential's
+# locked file (.locked-<name>.yaml): locking is then a rename, which needs no room. Without one,
+# a fresh write. lock_one never stops the caller: what it couldn't lock goes in lock_failed.
+lock_failed=""
+lock_one() {  # lock_one <name>
+  local n=$1 rc
+  if [ -f "$SEC/.locked-$n.yaml" ] && [ ! -L "$SEC/.locked-$n.yaml" ] \
+     && mv -f "$SEC/.locked-$n.yaml" "$SEC/$n.yaml" 2>/dev/null; then return 0; fi
+  # In a subshell with set -e of its own: write must stop at its first failure (a short file
+  # renamed into place would be worse), and its caller must go on.
+  set +e; ( set -e; write "$SEC" "$n" "$LOCKED $n" locked ); rc=$?; set -e
+  [ "$rc" = 0 ] || lock_failed+=" $n"
+  return 0
+}
+# The files in $SEC that hold a secret (anything but the locked marker, an unreadable one too).
+open_secrets() {
+  local f
+  [ -d "$SEC" ] || return 0
   shopt -s nullglob
-  for f in "$SEC"/*.yaml; do
-    n=$(basename "$f" .yaml)
-    grep -q "inline_string: \"$LOCKED " "$f" || write "$SEC" "$n" "$LOCKED $n" locked
-  done
+  for f in "$SEC"/*.yaml; do grep -q "inline_string: \"$LOCKED " "$f" 2>/dev/null || basename "$f" .yaml; done
   shopt -u nullglob
+  return 0
+}
+lock_or_die() {  # lock_or_die <name>: one credential, for the verbs that forget or move it
+  lock_one "$1"
+  [ -z "$lock_failed" ] || die "could not lock $1 (no room in $SEC?): nothing else was changed; it locks at its expiry"
+}
+lock_all() {  # lock_all [nowait]: nowait from boot (Envoy's start must not wait on a mint run)
+  local n open
+  run_dirs
+  for n in $(pass_names); do lock_one "$n"; done
+  # And any other file there (a credential whose metadata went), so nothing stays unlocked.
+  for n in $(open_secrets); do lock_one "$n"; done
+  # A secret still in place: Envoy stops (fail closed), so nothing uses it. From boot, the
+  # start is Envoy's own: boot-check, the next step of its start, refuses it instead.
+  open="$(open_secrets | tr '\n' ' ')"
+  if [ -n "$open" ]; then
+    echo "airlock-envoy-cred: could not lock ${open% } (no room in $SEC?): every pass credential must lock" >&2
+    if [ "${1:-}" != nowait ]; then
+      systemctl stop airlock-envoy.service || true
+      echo "airlock-envoy-cred: Envoy stopped, so nothing sends them. Free room in /run, then sudo airlock-envoy-cred lock and sudo airlock-envoy-apply" >&2
+    fi
+    exit 1
+  fi
   # Apps with a pass key: the key goes; a mint run in flight is waited for (it would put a
   # token back); their tokens lock now; a fresh run revokes them.
   [ -L "$MKEYS" ] || rm -f "${MKEYS:?}"/*.pem 2>/dev/null || true
@@ -456,6 +492,8 @@ case "$cmd" in
     t0=$(now); dl=$(deadline "$forsec") || dl=""
     bdl=$(( $(boot_secs) + ${dl:-0} - t0 ))
     [[ "$dl" =~ ^[0-9]+$ ]] && [ "$dl" -gt "$t0" ] || { lock_all; die "could not work out the deadline (unlock.conf?): every pass credential is locked"; }
+    # Each secret's locked file first (lock_one renames it into place): with none, no secret.
+    for name in "${!got[@]}"; do write "$SEC" "$name" "$LOCKED $name" locked ".locked-$name"; done
     write_state unlocked "$t0" "$dl" "$bdl"
     systemctl start "$TIMER" || { lock_all; die "could not start $TIMER (the expiry): nothing was unlocked"; }
     for name in "${!got[@]}"; do
@@ -566,7 +604,7 @@ case "$cmd" in
       exit 0
     fi
     is_pass "$1" || die "no pass credential or App $1"
-    write "$SEC" "$1" "$LOCKED $1" locked
+    lock_or_die "$1"
     rm -f "$PASS_DIR/$1"
     echo "==> $1 locked and forgotten (its entry stays in pass). Take it out of the site file and apply" ;;
   add)
@@ -673,6 +711,17 @@ case "$cmd" in
     if grep -q '^unlocked' "$STATE" 2>/dev/null && [[ "$dl" =~ ^[0-9]+$ && "$bdl" =~ ^-?[0-9]+$ ]] \
        && [ "$(now)" -lt "$dl" ] && [ "$(boot_secs)" -lt "$bdl" ] && systemctl start "$TIMER"; then :
     else lock_all nowait; fi ;;
+  boot-check)
+    # The step after boot, and the only one of Envoy's start that may refuse it: boot's own
+    # failures don't stop the start (its unit line ignores them), so a lock it couldn't write
+    # (no room in /run) would leave Envoy to start with a secret past its unlock. Reads only.
+    [ $# = 0 ] || die "usage: airlock-envoy-cred boot-check"
+    open="$(open_secrets | tr '\n' ' ')"
+    [ -n "$open" ] || exit 0
+    dl=$(sed -n 's/^deadline //p' "$STATE" 2>/dev/null || true); bdl=$(sed -n 's/^boot_deadline //p' "$STATE" 2>/dev/null || true)
+    if grep -q '^unlocked' "$STATE" 2>/dev/null && [[ "$dl" =~ ^[0-9]+$ && "$bdl" =~ ^-?[0-9]+$ ]] \
+       && [ "$(now)" -lt "$dl" ] && [ "$(boot_secs)" -lt "$bdl" ]; then exit 0; fi
+    die "${open% } still unlocked with no unlock in force (the lock could not be written: no room in $SEC?): Envoy does not start. Free room in /run, then sudo airlock-envoy-cred lock and systemctl start airlock-envoy" ;;
   status)
     if [ -f "$STATE" ]; then state_summary; else echo "no state (no pass credential since boot)"; fi
     shopt -s nullglob
@@ -740,7 +789,7 @@ case "$cmd" in
       setfmt=$(sed -n 's/^format //p' "$PASS_DIR/.$name.set")
       if reads_file && [ -f "$DIR/$name.yaml" ] && ! grep -q "inline_string: \"$LOCKED " "$DIR/$name.yaml"; then
         exec 9> "$RUN/.lock"; flock 9
-        write "$SEC" "$name" "$LOCKED $name" locked
+        lock_or_die "$name"
         rm -f "$PASS_DIR/.$name.set"
         if [ -f "$STATE" ] && grep -q '^unlocked' "$STATE"; then sed -i "/^credential $name pass /d" "$STATE"; else write_state locked; fi
         exec 9>&-
@@ -821,7 +870,7 @@ case "$cmd" in
     { [ -f "$PASS_DIR/.$name.set" ] && ! is_pass "$name" && [ -f "$DIR/$name.yaml" ]; } \
       || die "$name changed during the apply: check airlock-envoy-cred status"
     # The tmpfs copy locked before the record goes: killed between, the next set finishes it.
-    write "$SEC" "$name" "$LOCKED $name" locked
+    lock_or_die "$name"
     rm -f "$PASS_DIR/.$name.set"
     if [ -f "$STATE" ] && grep -q '^unlocked' "$STATE"; then sed -i "/^credential $name pass /d" "$STATE"; else write_state locked; fi
     echo "==> $name is a file credential now ($fmt), applied: Envoy uses it from the next request (its entry stays in pass)"

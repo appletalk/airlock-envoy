@@ -37,6 +37,11 @@ sed -i -e 's#^      \[ ! -f "$PASS_DIR/.$name.set" \] || mv -f "$PASS_DIR/.$name
 # A pause once a recovery holds the apply lock (to see set_back keep it).
 # shellcheck disable=SC2016  # the tool's own text
 sed -i 's#^      held6=1$#&; [ -z "${PAUSE_HELD6:-}" ] || sleep 1#' "$work/bin/airlock-envoy-cred"
+# A /run with no room: with FULL_SEC set, a fresh write into the secrets directory fails as
+# ENOSPC would (write's first file only); a rename still works.
+# shellcheck disable=SC2016  # the tool's own text
+sed -i '0,/^  } > "$tmp"$/s##  } > "$tmp"; [ -z "${FULL_SEC:-}" ] || [ "$1" != "$SEC" ] || { echo "No space left on device" >\&2; false; }#' "$work/bin/airlock-envoy-cred"
+[ "$(grep -c 'FULL_SEC' "$work/bin/airlock-envoy-cred")" = 1 ] || { echo "FAIL the FULL_SEC hook didn't take"; exit 1; }
 [ "$(grep -c 'KILL_AT_SETBACK\|KILL_BEFORE_WRITE\|KILL_BEFORE_RM\|PAUSE_HELD6' "$work/bin/airlock-envoy-cred")" = 5 ] || { echo "FAIL the kill points didn't take"; exit 1; }
 chmod +x "$work/bin/airlock-envoy-cred"
 # Each rewrite above must have taken: a missed one would test the real paths or owners.
@@ -209,6 +214,34 @@ root expire
 echo $((1000000 + 36000)) > "$work/clock/now"; root expire
 [ "$(secret_of "$R/secrets/gh.yaml")" = "airlock-envoy-locked gh" ] && grep -q '^locked' "$R/state" && grep -q "stop airlock-envoy-cred-expire.timer" "$work/systemctl.log" \
   && ok "expire: at the wall-clock deadline, locked and the timer stopped" || fail "expire at deadline"
+# --- locking with no room in /run: the locked file written ahead is renamed into place; without
+# one, Envoy stops; boot-check keeps Envoy from starting on a secret with no unlock in force.
+S=$R/secrets
+echo 1000000 > "$work/clock/now"; echo 500 > "$work/clock/boot"; cred unlock >/dev/null
+[ "$(secret_of "$S/.locked-gh.yaml")" = "airlock-envoy-locked gh" ] && grep -q '^  name: "gh"$' "$S/.locked-gh.yaml" && [ "$(stat -c %a "$S/.locked-gh.yaml")" = 640 ] \
+  && ok "unlock: each secret's locked file is written ahead, beside it (the secret gh, 0640)" || fail "no locked file ahead: $(ls -A "$S")"
+: > "$work/systemctl.log"; out="$(FULL_SEC=1 root lock 2>&1)"; rc=$?
+[ "$rc" = 0 ] && [ "$(secret_of "$S/gh.yaml")" = "airlock-envoy-locked gh" ] && [ ! -e "$S/.locked-gh.yaml" ] && ! grep -q 'stop airlock-envoy.service' "$work/systemctl.log" \
+  && ok "lock with no room: the locked file renamed into place, Envoy left running" || fail "lock with no room (rc $rc): $out / $(secret_of "$S/gh.yaml")"
+cred unlock >/dev/null; rm -f "$S/.locked-gh.yaml"; : > "$work/systemctl.log"
+out="$(FULL_SEC=1 root lock 2>&1)"; rc=$?
+[ "$rc" != 0 ] && [[ "$out" == *"could not lock gh"*"Envoy stopped"* ]] && grep -q 'stop airlock-envoy.service' "$work/systemctl.log" && [[ "$out" != *S3CRET* ]] \
+  && ok "lock with no room and no locked file ahead: fails, says so, Envoy stopped" || fail "fail closed (rc $rc): $out / $(cat "$work/systemctl.log")"
+: > "$work/systemctl.log"
+echo $((1000000 + 36000)) > "$work/clock/now"; out="$(FULL_SEC=1 root expire 2>&1)"; rc=$?
+[ "$rc" != 0 ] && grep -q 'stop airlock-envoy.service' "$work/systemctl.log" && ok "the expiry with no room: Envoy stopped as well" || fail "expire with no room (rc $rc): $out"
+out="$(root boot-check 2>&1)"; rc=$?
+[ "$rc" != 0 ] && [[ "$out" == *"gh still unlocked"*"Envoy does not start"* ]] && ok "boot-check: a secret past its deadline refuses Envoy's start" || fail "boot-check past deadline (rc $rc): $out"
+echo 1000000 > "$work/clock/now"; root boot-check && ok "boot-check: an unlock in force starts" || fail "boot-check within the deadline"
+echo $((1000000 + 36000)) > "$work/clock/now"; : > "$work/systemctl.log"
+out="$(FULL_SEC=1 root boot 2>&1)"; rc=$?
+! grep -q 'stop airlock-envoy.service' "$work/systemctl.log" && ! root boot-check >/dev/null 2>&1 \
+  && ok "boot with no room: no stop from inside Envoy's own start; boot-check refuses it instead" || fail "boot with no room (rc $rc): $out / $(cat "$work/systemctl.log")"
+root lock >/dev/null && [ "$(secret_of "$S/gh.yaml")" = "airlock-envoy-locked gh" ] && root boot-check \
+  && ok "room again: lock locks, boot-check lets Envoy start" || fail "lock after room came back"
+echo 1000000 > "$work/clock/now"; out="$(FULL_SEC=1 cred unlock 2>&1)"; rc=$?
+[ "$rc" != 0 ] && [ "$(secret_of "$S/gh.yaml")" = "airlock-envoy-locked gh" ] && ok "unlock with no room for the locked file ahead: nothing unlocked" || fail "unlock with no room (rc $rc): $out"
+root lock >/dev/null
 echo 1000000 > "$work/clock/now"; echo 500 > "$work/clock/boot"; cred unlock >/dev/null
 echo 900000 > "$work/clock/now"; echo $((500 + 36000)) > "$work/clock/boot"; root expire
 [ "$(secret_of "$R/secrets/gh.yaml")" = "airlock-envoy-locked gh" ] && ok "expire: the wall clock set back can't extend it (the boot clock locks)" || fail "boot clock"
