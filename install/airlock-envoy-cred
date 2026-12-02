@@ -340,7 +340,10 @@ open_secrets() {
 }
 lock_or_die() {  # lock_or_die <name>: one credential, for the verbs that forget or move it
   lock_one "$1"
-  is_locked "$1" || die "could not lock $1 (no room in $SEC?): nothing else was changed; it locks at its expiry"
+  is_locked "$1" && return 0
+  # Its file holds the secret still, or is gone (Envoy then keeps the value it read): Envoy stops.
+  systemctl stop airlock-envoy.service || true
+  die "could not lock $1 (no room in $SEC?): Envoy stopped, so nothing sends it; $1 is still a pass credential. Free room in /run, then sudo airlock-envoy-cred lock, run this again, and sudo airlock-envoy-apply"
 }
 lock_all() {  # lock_all [nowait]: nowait from boot (Envoy's start must not wait on a mint run)
   local n bad=""

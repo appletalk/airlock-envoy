@@ -265,6 +265,11 @@ out="$(FULL_SEC=1 root lock 2>&1)"; rc=$?
 [ "$rc" = 0 ] && [[ "$out" != *"No space"* ]] && ok "lock with no room, everything locked already: nothing to write, no error" || fail "relock with no room (rc $rc): $out"
 root add tmpx --pass work/kube >/dev/null; out="$(FULL_SEC=1 root remove tmpx 2>&1)"; rc=$?
 [ "$rc" = 0 ] && [ ! -e "$E/pass/tmpx" ] && ok "remove with no room, the credential locked already: removed" || fail "remove of a locked credential with no room (rc $rc): $out"
+root add tmpy --pass work/kube >/dev/null; uses gh tmpy; echo 1000000 > "$work/clock/now"; cred unlock >/dev/null; rm -f "$S/.locked-tmpy.yaml"; : > "$work/systemctl.log"
+out="$(FULL_SEC=1 root remove tmpy 2>&1)"; rc=$?
+[ "$rc" != 0 ] && [ -f "$E/pass/tmpy" ] && ! { [ -f "$S/tmpy.yaml" ] && ! grep -q 'airlock-envoy-locked' "$S/tmpy.yaml"; } && grep -q 'stop airlock-envoy.service' "$work/systemctl.log" && [[ "$out" == *"Envoy stopped"* ]] \
+  && ok "remove of an unlocked credential with no room: the secret's file gone, Envoy stopped, the record kept, says so" || fail "remove, unlocked, no room (rc $rc): $out / $(cat "$work/systemctl.log")"
+root lock >/dev/null; root remove tmpy >/dev/null; uses gh
 echo 1000000 > "$work/clock/now"; out="$(FULL_SEC=1 cred unlock 2>&1)"; rc=$?
 [ "$rc" != 0 ] && [ "$(secret_of "$S/gh.yaml")" = "airlock-envoy-locked gh" ] && ok "unlock with no room for the locked file ahead: nothing unlocked" || fail "unlock with no room (rc $rc): $out"
 root lock >/dev/null
