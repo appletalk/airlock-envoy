@@ -68,10 +68,15 @@ is given.
   metadata is gone.
 - **Locking needs no room.** A full `/run` (a host process can fill it; a box can't) must not
   keep a secret live. Each unlock writes, before each secret, that credential's locked file
-  beside it (`.locked-<name>.yaml`); locking renames it into place, which needs no space. If a
-  secret still can't be locked, `lock` and the expiry stop Envoy, so nothing sends it, and
-  Envoy's start runs `boot-check` after `boot`: it refuses to start while a secret is in place
-  with no unlock in force (boot's own failures don't stop the start; this one does).
+  beside it (`.locked-<name>.yaml`); locking renames it into place, which needs no space.
+  Without one, a fresh write; failing that, the secret's file is removed (an unlink frees room)
+  and written again. If a credential still isn't locked, the state file goes too (so nothing
+  takes the unlock as still in force), `lock` and the expiry stop Envoy, so nothing sends it,
+  and Envoy's start runs `boot-check` after `boot`: it refuses to start while a secret is in
+  place with no unlock in force, its expiry timer not running, or a file the config reads
+  missing (boot's own failures don't stop the start; this one does). This covers pass
+  credentials. A GitHub App's minted tokens are locked by a write as well (the mint account's);
+  with no room that can fail, and the token is then left to the mint run's revocation.
 
 ## Operator flow
 

@@ -305,16 +305,28 @@ write_state() {  # write_state locked | unlocked <unlocked at> <deadline> <boot 
 # Locking must work when /run is full (a write can fail; a box can't fill it, but a host
 # process can). Each unlock writes, next to each secret and before it, the same credential's
 # locked file (.locked-<name>.yaml): locking is then a rename, which needs no room. Without one,
-# a fresh write. lock_one never stops the caller: what it couldn't lock goes in lock_failed.
-lock_failed=""
-lock_one() {  # lock_one <name>
-  local n=$1 rc
+# a fresh write; failing that, the secret's file is removed (an unlink frees room, never needs
+# it) and written again. A locked file is left as it is.
+is_locked() { [ -f "$SEC/$1.yaml" ] && grep -q "inline_string: \"$LOCKED " "$SEC/$1.yaml" 2>/dev/null; }
+write_locked() {  # write_locked <name>: its locked file, every step checked (set -e or not)
+  local n=$1 tmp
+  tmp="$(mktemp "$SEC/.new.XXXXXX")" || return 1
+  { printf '# airlock-envoy credential %s, format locked, set %s\n' "$n" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+      && printf 'resources:\n- "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.Secret\n' \
+      && printf '  name: "%s"\n  generic_secret: { secret: { inline_string: "%s" } }\n' "$n" "$LOCKED $n"; } > "$tmp" \
+    || { rm -f "$tmp"; return 1; }
+  chown "root:$grp" "$tmp"; chmod 0640 "$tmp"
+  grep -qx "  generic_secret: { secret: { inline_string: \"$LOCKED $n\" } }" "$tmp" && [ "$(stat -c '%a %G' "$tmp")" = "640 $grp" ] \
+    && mv -f "$tmp" "$SEC/$n.yaml" && return 0
+  rm -f "$tmp"; return 1
+}
+lock_one() {  # lock_one <name>: never stops the caller; is_locked says how it went
+  local n=$1
+  is_locked "$n" && return 0
   if [ -f "$SEC/.locked-$n.yaml" ] && [ ! -L "$SEC/.locked-$n.yaml" ] \
-     && mv -f "$SEC/.locked-$n.yaml" "$SEC/$n.yaml" 2>/dev/null; then return 0; fi
-  # In a subshell with set -e of its own: write must stop at its first failure (a short file
-  # renamed into place would be worse), and its caller must go on.
-  set +e; ( set -e; write "$SEC" "$n" "$LOCKED $n" locked ); rc=$?; set -e
-  [ "$rc" = 0 ] || lock_failed+=" $n"
+     && mv -f "$SEC/.locked-$n.yaml" "$SEC/$n.yaml" 2>/dev/null && is_locked "$n"; then return 0; fi
+  write_locked "$n" && return 0
+  rm -f "$SEC/$n.yaml"; write_locked "$n" || true
   return 0
 }
 # The files in $SEC that hold a secret (anything but the locked marker, an unreadable one too).
@@ -328,19 +340,20 @@ open_secrets() {
 }
 lock_or_die() {  # lock_or_die <name>: one credential, for the verbs that forget or move it
   lock_one "$1"
-  [ -z "$lock_failed" ] || die "could not lock $1 (no room in $SEC?): nothing else was changed; it locks at its expiry"
+  is_locked "$1" || die "could not lock $1 (no room in $SEC?): nothing else was changed; it locks at its expiry"
 }
 lock_all() {  # lock_all [nowait]: nowait from boot (Envoy's start must not wait on a mint run)
-  local n open
+  local n bad=""
   run_dirs
-  for n in $(pass_names); do lock_one "$n"; done
-  # And any other file there (a credential whose metadata went), so nothing stays unlocked.
-  for n in $(open_secrets); do lock_one "$n"; done
-  # A secret still in place: Envoy stops (fail closed), so nothing uses it. From boot, the
-  # start is Envoy's own: boot-check, the next step of its start, refuses it instead.
-  open="$(open_secrets | tr '\n' ' ')"
-  if [ -n "$open" ]; then
-    echo "airlock-envoy-cred: could not lock ${open% } (no room in $SEC?): every pass credential must lock" >&2
+  for n in $(pass_names) $(open_secrets); do lock_one "$n"; done
+  for n in $(pass_names) $(open_secrets); do is_locked "$n" || bad+=" $n"; done
+  # One not locked (its file a secret still, or gone, which Envoy answers with the value it
+  # holds): the state goes (an unlink needs no room), so neither boot nor boot-check takes the
+  # unlock as in force; and Envoy stops, so nothing sends it. From boot, the start is Envoy's
+  # own: boot-check, the next step of its start, refuses it instead.
+  if [ -n "$bad" ]; then
+    rm -f "$STATE"
+    echo "airlock-envoy-cred: could not lock$bad (no room in $SEC?): every pass credential must lock" >&2
     if [ "${1:-}" != nowait ]; then
       systemctl stop airlock-envoy.service || true
       echo "airlock-envoy-cred: Envoy stopped, so nothing sends them. Free room in /run, then sudo airlock-envoy-cred lock and sudo airlock-envoy-apply" >&2
@@ -361,7 +374,10 @@ lock_all() {  # lock_all [nowait]: nowait from boot (Envoy's start must not wait
     systemctl start --no-block "$MINT_SVC" 2>/dev/null || true
   fi
   [ -z "${NOLOCK:-}" ] || return 0
-  write_state locked
+  # The state with no room: the credentials are locked all the same; a state that can't say so
+  # goes, rather than say "unlocked" (no state reads as locked everywhere).
+  set +e; ( set -e; write_state locked ) 2>/dev/null; n=$?; set -e
+  [ "$n" = 0 ] || { rm -f "$STATE"; echo "airlock-envoy-cred: every pass credential is locked; the state file could not be written (no room in /run?), so it was removed" >&2; }
   systemctl stop "$TIMER" 2>/dev/null || true
 }
 # The unlock's end: unlock.conf's max_lifetime (or --for, never longer), and the next
@@ -716,11 +732,14 @@ case "$cmd" in
     # failures don't stop the start (its unit line ignores them), so a lock it couldn't write
     # (no room in /run) would leave Envoy to start with a secret past its unlock. Reads only.
     [ $# = 0 ] || die "usage: airlock-envoy-cred boot-check"
+    for n in $(config_sec_names); do
+      [ -f "$SEC/$n.yaml" ] || die "$SEC/$n.yaml is missing (no room in /run?): Envoy does not start. Free room in /run, then sudo airlock-envoy-cred lock and systemctl start airlock-envoy"
+    done
     open="$(open_secrets | tr '\n' ' ')"
     [ -n "$open" ] || exit 0
     dl=$(sed -n 's/^deadline //p' "$STATE" 2>/dev/null || true); bdl=$(sed -n 's/^boot_deadline //p' "$STATE" 2>/dev/null || true)
     if grep -q '^unlocked' "$STATE" 2>/dev/null && [[ "$dl" =~ ^[0-9]+$ && "$bdl" =~ ^-?[0-9]+$ ]] \
-       && [ "$(now)" -lt "$dl" ] && [ "$(boot_secs)" -lt "$bdl" ]; then exit 0; fi
+       && [ "$(now)" -lt "$dl" ] && [ "$(boot_secs)" -lt "$bdl" ] && systemctl is-active --quiet "$TIMER"; then exit 0; fi
     die "${open% } still unlocked with no unlock in force (the lock could not be written: no room in $SEC?): Envoy does not start. Free room in /run, then sudo airlock-envoy-cred lock and systemctl start airlock-envoy" ;;
   status)
     if [ -f "$STATE" ]; then state_summary; else echo "no state (no pass credential since boot)"; fi
