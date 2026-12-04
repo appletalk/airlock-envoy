@@ -78,6 +78,25 @@ line holds the refusal.
 
 `connection` is a number in HTTP lines and a string in SNI lines.
 
+## Intercepted requests
+
+On a listener with `intercept ... on`, each request in a tunnel to an intercepted host is a line
+of its own (`kind: intercept`), carrying the tunnel's `connection` so it joins its CONNECT line:
+
+- who and what: `listener`, `user`, `host`, `method`, `path` (without its query, a Remote Control
+  session id masked) and `query_keys` (the query's keys only);
+- the decision: `route`, `status`, `flags`, `details`, `refused` and `refused_type` (the rule
+  that refused it), `would_refuse` (a rule on `log`), `exempt` (rules Remote Control's event
+  upload was exempt from);
+- the request: `model`, `stream`, `tool_count`, `typed_tools`, `user_agent`, `beta`, `upgrade`;
+- the answer: the token counts (`input_tokens`, `output_tokens`, `cache_read_tokens`,
+  `cache_write_tokens`), `content_type`, `content_encoding`, `request_id`;
+- the connection: `protocol`, `tls`, `upstream_tls`, `upstream_protocol`, `upstream`, bytes and
+  times.
+
+What the box chooses is capped (path 1 KiB, query keys 512 bytes, host 256 bytes). Never a body,
+a cookie or a credential header.
+
 ## What is never logged
 
 No rendered log format names a request header, because Envoy's access log sees headers *after*

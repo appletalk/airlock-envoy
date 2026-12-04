@@ -110,13 +110,19 @@ it doesn't stop: the README's [Interception](../README.md#interception). With `o
 listener may not also list another name under `anthropic.com`, `claude.com` or `claude.ai`
 (as `host:port` or `http://`), and its `web` profile refuses those names.
 
+`intercept-required prepare|on <user>...` (one line, every user on it) makes interception
+mandatory for those users: apply refuses the site file if a listener of theirs that reaches
+Anthropic has no `intercept` line at that level or above (`prepare` accepts `prepare` or `on`),
+or if a named user has no listener at all.
+
 ## Syntax
 
 - Lowercase names, explicit ports, no wildcards, URLs, IPv6 destinations or Windows line endings.
 - `#` starts a comment.
 - Listener names: `a-z`, `0-9` and `-`, starting with a letter, up to 32 characters.
-- Reserved: `admin` (Envoy's admin socket), `client`, `http`, `intercept`, `internal-name`,
-  `internal-net`, `log-journal`, and the built-in `anthropic`. `web` is a destination, not a listener name.
+- Reserved: `admin` (Envoy's admin socket), `client`, `http`, `intercept`,
+  `intercept-required`, `internal-name`, `internal-net`, `log-journal`, and the built-in
+  `anthropic`. `web` is a destination, not a listener name.
 - A bad line stops the apply with its line number.
 
 ## What an apply does
@@ -151,24 +157,17 @@ If Envoy does not start with the new config, the previous one goes back.
   would change the allowed destinations, apply shows the change and asks (`--yes` skips) before
   installing it.
 
-## Upgrading from one global client
+## Installing a site file with the service
 
-Earlier versions took one client user for every socket (`install-service.sh <user>`), with
-sockets in `/run/airlock-envoy/` itself. To upgrade:
+`sudo install/install-service.sh --site FILE [--yes]` installs FILE as the site file in the same
+step as the service. Use it when the site file needs this version (a format the installed
+tools can't read), such as an install whose sockets have no `client` lines yet:
 
-1. Write the site file with a `client` line for every listener. The built-in `anthropic` has no
-   socket now, so give it a listener of your own if you used it directly.
-2. Install with it: `sudo install/install-service.sh --site FILE`.
-
-What that does:
-
-- This version checks FILE, shows what it changes and asks (`--yes` skips). It installs it as the
-  site file in the same step, since the earlier version's tools can't read the new format and
-  this version refuses the old file.
-- A client user given on the command line is ignored, with a warning.
-- A site file it rejects changes nothing.
-- The file it replaces is kept as `site.conf.prev` (an earlier version reads only that).
-- If the apply itself fails after that (say Envoy won't start), egress stays shut and `--status`
-  says "Applied: NO". Fix the cause and rerun `install-service.sh` (no `--site`).
-- The old sockets, their manifests and the global ACL drop-in go. Boxes need their new socket
-  path and a relaunch.
+- FILE is checked by this version, its change shown, and the install asks (`--yes` skips). A
+  file it rejects changes nothing.
+- The file it replaces is kept as `site.conf.prev`.
+- If the apply fails after that (say Envoy won't start), egress stays shut and `--status` says
+  "Applied: NO". Fix the cause and rerun `install-service.sh` (no `--site`).
+- `install-service.sh` takes no client user: a user name on its command line is ignored with a
+  warning. Sockets outside a user's directory (directly in `/run/airlock-envoy/`) and the global
+  ACL drop-in are removed; boxes need their new socket path and a relaunch.

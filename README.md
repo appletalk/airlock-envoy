@@ -18,8 +18,7 @@ How it fits with claude-airlock, and one request followed from the box to the se
 
 ![claude-airlock is the room the agent works in: a container with one project folder and no network. airlock-envoy is the one door out: a proxy on the host that tunnels to exact hosts, or checks a plain HTTP request and adds the service token itself, or refuses, and logs each decision. One git push is followed through its five steps.](docs/together.svg)
 
-Each socket belongs to one user and carries one allowlist. Envoy never decrypts TLS. It offers
-two modes:
+Each socket belongs to one user and carries one allowlist. It offers two modes:
 
 | Mode | For | What the proxy does |
 |---|---|---|
@@ -28,6 +27,8 @@ two modes:
 
 Per-repo scoping is the `repos` option of the `http` line, read-only repos its `repos-read`,
 protected branches its `protect`; a GitHub App credential gets each line its own minted token.
+Envoy decrypts no tunnel, except a listener's tunnels to Anthropic when the site file says so
+([Interception](#interception)).
 
 ## Contents
 

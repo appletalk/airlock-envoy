@@ -128,7 +128,7 @@ the minter's own `mark` as the minter's account, and `check` runs as that accoun
 a compromised minter plants there (a link, a file) can make root write, change or remove anything
 elsewhere.
 
-Apps have a `kind` (`github-app` today); another issuer of short-lived credentials would be
+Apps have a `kind` (only `github-app` so far); another issuer of short-lived credentials would be
 another kind, minted by the same account. The minter talks to the GitHub API directly
 (HTTPS, the system CAs or the App's own `--ca`), not through Envoy. curl gets the JWT and the
 tokens on stdin, never in its argv; GitHub's JSON is read by python3 (needed on hosts using an
@@ -139,8 +139,8 @@ one at a time (a lock), so two can't revoke each other's fresh tokens.
 
 - The JWT: RS256 with the App's key, `iat` a minute back (clock skew), `exp` nine minutes on.
 - The token is opaque: anything of `[A-Za-z0-9._-]`, 20 to 4096 characters, is taken. That
-  covers GitHub's stateless tokens (since 2026: `ghs_<app id>_<JWT>`, about 520 characters, the
-  length varying) and the 40-character ones before them. `expires_at` may carry fractions of a
+  covers GitHub's stateless tokens (`ghs_<app id>_<JWT>`, about 520 characters, the length
+  varying) and the older 40-character ones. `expires_at` may carry fractions of a
   second or an offset. A 201 whose token or expiry doesn't fit is logged by its shape (length,
   kinds of character, the expiry as sent; never the token), and the token is revoked at once if
   it can be sent in a header, so it doesn't stay live and unused for its hour.

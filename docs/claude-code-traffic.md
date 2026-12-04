@@ -1,9 +1,10 @@
 # Claude Code's traffic to Anthropic: observations
 
-Notes from a lab run (2026-11-30) that put a TLS-inspecting Envoy between Claude Code and
-Anthropic, to see what a proxy in front of it has to allow and what it can check. Claude Code
-2.1.330 with a subscription (claude.ai) login, Envoy 1.40.2. These are observations of one
-version, not a documented interface: paths and behaviour change between releases.
+Observations from a lab run that put a TLS-inspecting Envoy between Claude Code and Anthropic,
+to see what a proxy in front of it has to allow and what it can check. Claude Code 2.1.330 with
+a subscription (claude.ai) login, Envoy 1.40.2. They hold for that version, not as a documented
+interface: paths and behaviour change between releases. airlock-envoy's interception is built
+on them (the README's [Interception](../README.md#interception)).
 
 ## Hosts
 

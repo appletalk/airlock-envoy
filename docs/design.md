@@ -40,7 +40,7 @@ systemd's sandboxing:
 - read-only system, no home, private `/tmp` and devices;
 - a syscall allowlist (`@system-service`; the Envoy units add `mincore`, which Envoy's allocator
   needs);
-- no core dumps; the Envoy and mint units also no swap;
+- no core dumps; both Envoy units and the mint also no swap;
 - the relay also has no network at all.
 
 The other units:
@@ -50,6 +50,9 @@ The other units:
 - `airlock-envoy-mint.service` runs as its own account (`airlock-envoy-mint`), no capabilities,
   a read-only system but for its three directories under `/run/airlock-envoy-mint`
   ([github-app.md](github-app.md#the-key-and-who-holds-it)).
+- `airlock-envoy-ca-check.service` runs `airlock-envoy-ca check` as root with only
+  `CAP_DAC_OVERRIDE`, a read-only system and no network (Unix sockets only, for Envoy's admin
+  socket).
 - `airlock-envoy-cred-expire.service` and `airlock-envoy-logrotate.service` run as root with a
   bounded capability set (file ownership and access, and `SETUID`/`SETGID`, for what they run
   as other accounts), no network (`PrivateNetwork`, Unix sockets only), and a read-only system
@@ -89,7 +92,11 @@ The config `airlock-envoy-apply` renders (`--render` prints it):
 
 Step 2 matters because the allowed names share their address with many other sites (other
 Anthropic properties on the same CDN edge). Without it, `CONNECT api.anthropic.com:443` with
-another SNI reached those sites.
+another SNI would reach those sites.
+
+On a listener with an `intercept ... on` line, a tunnel to one of the built-in `anthropic` hosts
+goes to an internal listener that ends the box's TLS instead and checks each request (the
+README's [Interception](../README.md#interception)). Every other tunnel works as above.
 
 **Limits:**
 
