@@ -2,8 +2,9 @@
 
 `/etc/airlock-envoy/site.conf` defines this host's listeners. The README has the overview and
 the keyword table; this page has every rule. `configs/site.conf.example` is a worked example,
-and `airlock-envoy-apply --help` is the built-in summary of listeners and modes (the `http`
-line's options are in the README).
+and `airlock-envoy-apply --help` is the built-in summary of listeners and modes. The `http`
+line's options are in the README's [The `http` line](../README.md#the-http-line), each preset's
+in [presets.md](presets.md).
 
 ## Destinations
 
@@ -78,6 +79,42 @@ local service meant for one user (an audit store for an auditor) from reaching e
 shared listener. List it on that user's own listeners.
 
 The audit log names the user (`user`) on every request line.
+
+## Socket upstreams
+
+`http <host> socket <path> rules <preset>` points a plain-HTTP host at a service on this machine
+behind a Unix socket. The name is only what the box asks for (`http://<host>/`); nothing
+resolves it.
+
+- Envoy's account must be allowed to connect (the socket's owner or an ACL).
+- **One user only:** like a credential, a socket upstream may be reached by one user's
+  listeners alone (see [above](#client-listener-user)).
+- The socket is opened when a request comes, so the service can start after Envoy; a missing
+  socket, or one Envoy can't connect to, is a 503 for that request. In the client manifest its
+  port shows as 443 and is not used.
+- Headers the box sends that no rule removes (`Authorization` included) reach the service as
+  they are, as with any host without a credential: the service itself decides what they mean.
+
+**Where the socket may be.** Apply refuses a path:
+
+- in Envoy's own directories (`/run/airlock-envoy/`, `/run/airlock-envoy-*`,
+  `/var/log/airlock-envoy*`, `/etc/airlock-envoy*`, `/var/lib/airlock-envoy*`), under `/proc`
+  or `/sys`, where Envoy's unit can't see (`/home`, `/root`, `/run/user`, `/tmp`, `/var/tmp`,
+  `/dev`), or in a system service's (`/run/systemd`, `/run/dbus`: a box could write to the
+  journal or the bus through it);
+- with a link anywhere on it, a loop included (whoever owns the directory holding a link could
+  repoint it after the apply);
+- where an ordinary user could put a socket of their own: every directory on the way must be
+  owned by root or a system account (below `UID_MIN`, or systemd's `DynamicUser` range; not
+  nobody), not by Envoy's own accounts, and writable by its owner alone; the socket, once
+  there, owned by such an account;
+- through a directory Envoy can't pass (others' `x`, or group `x` with one of Envoy's groups;
+  ACLs aren't read, so access granted only by an ACL is refused), or on a FUSE filesystem (its
+  owner reports whatever it likes).
+
+The socket's own permissions aren't checked (an ACL for Envoy's account is the usual grant).
+Apply checks each part as it runs, on that machine, as the user running it: a part it can't
+look into refuses, and a directory not there yet is checked at the next apply.
 
 ## `internal-name` and `internal-net`
 

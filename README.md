@@ -102,16 +102,15 @@ sudo install/install-service.sh               # system account, units, airlock-e
   that one member;
 - installs the units, `airlock-envoy-apply`, `airlock-envoy-cred`, `airlock-envoy-mint` and
   `airlock-envoy-ca` in
-  `/usr/local/sbin`, the GraphQL, push and MCP tool checks, the log rotation config, and the
-  mint's tmpfiles.d entry; creates `/etc/airlock-envoy-web`, and moves a web log from before the
-  web account to `/var/log/airlock-envoy-web/`;
+  `/usr/local/sbin`, the GraphQL, push, MCP tool and interception checks, the log rotation
+  config, and the mint's tmpfiles.d entry;
 - enables the log rotation timer and the interception CA's daily expiry check;
 - runs `airlock-envoy-apply`, which renders `/etc/airlock-envoy/envoy.yaml` from
   `/etc/airlock-envoy/site.conf` and starts Envoy and one box socket per listener.
 
 Without a site file there are no box sockets yet; the script says so. `install-service.sh
 --site FILE [--yes]` installs FILE as the site file in the same step (see
-[docs/site-file.md](docs/site-file.md#upgrading-from-one-global-client)).
+[docs/site-file.md](docs/site-file.md#installing-a-site-file-with-the-service)).
 
 Running `install-service.sh` again (to pick up a new built-in list, say) keeps the sockets that
 running boxes hold.
@@ -286,18 +285,16 @@ intercept agent-web anthropic prepare
   whole within a minute, 16 connections per host, idle ones closed after a minute: at most
   256 MiB of requests held per listener, plus the check's own copies of the body it reads (about
   three to four times the body, per worker thread, collected after each large request).
-  Answers are streamed, with about 4 MiB held back per connection when a box stops reading. Measured
-  (`LOAD=9 WORKERS=20 test/intercept-e2e.sh`): three listeners each at their cap with 15 MiB
-  requests, 20 worker threads, nine rounds: Envoy peaked at 1.9 GiB and stayed there. The
-  total grows by about 256 MiB per intercepting listener at its cap, plus the check's copies per
-  worker thread, so with 20 threads the unit's `MemoryMax` (4G) would be reached with ten or so
-  listeners at their cap at once (fewer on a host with more threads) (each a
-  different box: a box has one socket); raise it for a site with that many. Nothing acts site-wide, so one box's load doesn't make another
-  listener refuse. The check runs on Envoy's worker threads, which every listener shares: the
-  worst 16 MiB body costs under 0.8 s of one (measured with the compiler off, as in
-  Envoy, on a current desktop CPU; a slower one takes longer), so a box sending such bodies on all 16 connections can slow other listeners while it
-  does. The unit's `MemoryMax` (4G) is the host's
-  backstop.
+  Answers are streamed, with about 4 MiB held back per connection when a box stops reading.
+  Nothing acts site-wide, so one box's load doesn't make another listener refuse.
+- **Memory and CPU.** Three listeners at their cap with 15 MiB requests and 20 worker threads
+  peaked at 1.9 GiB (`LOAD=9 WORKERS=20 test/intercept-e2e.sh`). Each intercepting listener at
+  its cap adds about 256 MiB, plus the check's copies per worker thread, so with 20 threads the
+  unit's `MemoryMax` (4G, the host's backstop) is reached with ten or so listeners at their cap
+  at once (fewer with more threads); raise it for a site with that many. The check runs on
+  Envoy's worker threads, which every listener shares: the worst 16 MiB body costs under 0.8 s
+  of one on a current desktop CPU, so a box sending such bodies on all 16 connections can slow
+  other listeners while it does.
 
 ### Applying
 
@@ -374,37 +371,12 @@ It is site-wide and must come above any listener that uses it. A listener lists 
   address passes. (A k3s server CA also signs the node's kubelet certificate; Envoy never dials
   that, being pinned to the API port.)
 - **`socket <path>`**: the host is a service on this machine behind a Unix socket (a local log
-  store, say), so it needs no network port at all. Envoy speaks plain HTTP to the socket, with
-  `Host` set to `<host>`, and the preset still checks each request. The name is only what
-  the box asks for (`http://<host>/`); nothing resolves it. A socket host has no port, `ca` or
-  `credential`. Envoy's account must be allowed to connect (the socket's owner or an ACL).
-  **One user only:** like a credential, a socket upstream may be reached by one user's
-  listeners alone (apply refuses it on two users' listeners, directly or through an include), so
-  the service is never handed to every user of a shared listener by one line.
-  It is read when the request comes, so the service can start after Envoy, and a missing socket
-  is a 503 for that request. In the client manifest its port shows as 443 and is not used.
-  Headers the box sends that no rule removes (`Authorization` included) reach the service as
-  they are, as with any host without a credential: the service itself decides what they mean.
-  **Where the socket may be:**
-  - not in Envoy's own directories (`/run/airlock-envoy/`, `/run/airlock-envoy-*`,
-    `/var/log/airlock-envoy*`, `/etc/airlock-envoy*`,
-    `/var/lib/airlock-envoy*`), under `/proc` or `/sys`, where Envoy's unit can't see (`/home`,
-    `/root`, `/run/user`, `/tmp`, `/var/tmp`, `/dev`), nor a system service's (`/run/systemd`,
-    `/run/dbus`: a box could write to the journal or the bus through it);
-  - written as its real path: no link anywhere on it, a loop included (whoever owns the
-    directory holding a link could repoint it after the apply);
-  - only where no ordinary user could put a socket of their own: every directory on the way
-    owned by root or a system account (below `UID_MIN`, or systemd's `DynamicUser` range; not
-    nobody), not by Envoy's own accounts, and writable by its owner alone; the socket, once
-    there, owned by such an account;
-  - every directory one Envoy can pass through (others' `x`, or group `x` with one of Envoy's
-    groups; ACLs aren't read, so access granted only by an ACL is refused), and none on a FUSE
-    filesystem (its owner reports whatever it likes). The socket's own permissions aren't
-    checked (an ACL for Envoy's account is the usual grant): if Envoy can't connect, each
-    request gets a 503.
-
-  Apply checks each part as it runs, on that machine, as the user running it: a part it can't
-  look into refuses, and a directory not there yet is checked at the next apply.
+  store, say), so it needs no network port. Envoy speaks plain HTTP to the socket with `Host`
+  set to `<host>`, and the preset still checks each request; nothing resolves the name. A socket
+  host has no port, `ca` or `credential`, and like a credential it may be reached by one user's
+  listeners only. Apply checks where the socket may be (root- or system-owned directories all
+  the way, no links, not in Envoy's own or a system service's directories): see
+  [docs/site-file.md](docs/site-file.md#socket-upstreams).
   ```
   http store.example socket /run/example-store/store.sock rules victoria-logs
   auditor @anthropic http://store.example
@@ -420,40 +392,27 @@ It is site-wide and must come above any listener that uses it. A listener lists 
   ```
 - **`projects`** (GitHub presets only): lets Projects v2 item writes through for those project
   IDs. See [docs/presets.md](docs/presets.md#projects-v2).
-- **`repos`** (the `git`, `git-read`, `forgejo` and GitHub presets): the box's requests may name only those
-  repos (`<owner>/*` for all of an owner's) to read, clone or write; on GitHub, GraphQL is
-  refused, so `gh` works through `gh api` (REST). A listed repo's fork network stays readable
-  through it. See [docs/presets.md](docs/presets.md#repo-scoping-repos).
-  ```
-  http github.com      rules git        credential github-git repos example-org/*,alice/tools
-  http api.github.com  rules github-api credential github-api repos example-org/*,alice/tools
-  ```
-- **`repos-read`** (the same presets but `git-read`, which is read only already): repos the box
-  may only read, on the same line as `repos` or alone. Their reads (GET and HEAD) and git fetch
-  pass with the line's credential; a push, or an API write under the repo's path, gets 403
-  "this repo is read only" (other writes, the generic refusal). So one token that may write some
-  repos serves a box that should only read others. A repo is in one of the two lists
-  (`<owner>/*` takes every repo of that owner). A writable repo can still act on a read-only
-  one by reference (closing keywords, mentions). See
+- **`repos`** (the `git`, `git-read`, `forgejo` and GitHub presets): the box's requests may name
+  only those repos (`<owner>/*` for all of an owner's); on GitHub, GraphQL is then refused, so
+  `gh` works through `gh api` (REST). See [docs/presets.md](docs/presets.md#repo-scoping-repos).
+- **`repos-read`** (the same presets but `git-read`): repos the box may only read, with the
+  line's credential; a push or an API write there gets 403 "this repo is read only". See
   [docs/presets.md](docs/presets.md#read-only-repos-repos-read).
   ```
-  http api.github.com  rules github-api credential gh-api repos example-org/app repos-read alice/tools
+  http github.com      rules git        credential github-git repos example-org/*,alice/tools
+  http api.github.com  rules github-api credential github-api repos example-org/app repos-read alice/tools
   ```
 - **`protect`** (the `git` and `forgejo` presets): branches a push may not create, update,
-  force or delete (`<name>`, or `<prefix>/*` for every branch under it; any case). Envoy reads
-  the push's ref updates before anything goes upstream and refuses the whole push if one names a
-  protected branch; git shows the reason and `! [remote rejected]`. Opt-in per line, and per
-  repo through two definitions of the host (one with `protect`, one without). Defense in depth:
-  the server's own branch protection stays the main guard where it has one. See
+  force or delete (`<name>`, or `<prefix>/*`). Envoy reads the push's ref updates before
+  anything goes upstream and refuses the whole push if one names a protected branch. Defense in
+  depth: the server's own branch protection stays the main guard. See
   [docs/presets.md](docs/presets.md#protected-branches-protect).
   ```
   http github.com@deploy rules git credential gh-git repos example-org/config protect main,release/*
   http github.com@work   rules git credential gh-git repos example-org/app
   ```
-- **`endpoints`** (the `mcp` preset, required there): the MCP servers' paths on the host, each
-  matched exactly. Nothing else on the host is reachable, OAuth discovery included: the
-  credential comes from Envoy. **`tools`** lets only the named tools be called on an endpoint;
-  **`deny-tools`** refuses the named ones. An endpoint takes one list or none. See
+- **`endpoints`**, **`tools`**, **`deny-tools`** (the `mcp` preset; `endpoints` required): the MCP
+  servers' exact paths on the host, and which tools may (or may not) be called on each. See
   [docs/presets.md](docs/presets.md#mcp).
   ```
   http mcp.example.com rules mcp credential mcp-token endpoints /alpha/mcp,/beta/mcp
@@ -461,14 +420,8 @@ It is site-wide and must come above any listener that uses it. A listener lists 
   ```
   (one line in the site file; split here for reading)
 - **A credential per repo**: a listener may list several definitions of one host if each has
-  `repos` (or `repos-read`) and no repo is in two of them. Each repo's requests carry its own definition's
-  credential (say an organisation's App for its repos and a personal token for your own).
-  See [docs/presets.md](docs/presets.md#several-credentials-on-one-host).
-  ```
-  http api.github.com@org  rules github-api    credential org-app  repos example-org/*
-  http api.github.com@me   rules github-issues credential alice-pat repos alice/tools
-  agent  @anthropic http://api.github.com@org http://api.github.com@me
-  ```
+  `repos` (or `repos-read`) and no repo is in two of them; each repo's requests carry its own
+  definition's credential. See [docs/presets.md](docs/presets.md#several-credentials-on-one-host).
 - **No tunnelling around it.** A host the listener lists as `http://` gets no CONNECT route in
   it, `web` included (the web Envoy refuses it as a server name too); a host defined only for
   other listeners is an ordinary `web` host here, without the credential. Other names on the
@@ -523,7 +476,7 @@ is first.
 Locked, a request using one gets **423 Locked** from Envoy itself (`x-airlock-envoy: locked`,
 "credential <name> is locked on this host: ... do not retry"); nothing goes upstream. A box can
 never unlock: see [docs/unlock.md](docs/unlock.md) for the boundary, the expiry and the limits.
-File credentials work as before; the backend is per credential.
+File credentials are unaffected: the backend is per credential.
 
 **GitHub App credentials (minted per line).** A credential can be a GitHub App installation:
 each site-file line that uses it gets its own short-lived installation token, minted for that
@@ -592,27 +545,12 @@ use `git-read`.
 With `forgejo`, which branches and tags a push may touch is the server's protection. Both
 GitHub presets check every `POST /graphql` write against an allowlist.
 
-**What the presets don't bound** (the site's job):
-
-- **Repo scoping is opt-in.** Without `repos`, a box can read any repo the token can (a GitHub
-  token also reads every public repo), and write issues and comments in any it may write: it
-  could copy a private repo into another repo's issue. Only the token's (or App installation's)
-  repo list bounds this. With `repos` (or `repos-read`), GraphQL is refused, and a listed repo still reads its
-  fork network (parent and forks) and can reach other repos by reference
-  ([docs/presets.md](docs/presets.md#repo-scoping-repos)).
-- **Label and comment writes also land on PRs**, where org automation (an auto-merge label, a
-  comment-triggered workflow) can turn them into merges or deploys.
-- **Assignment can start an agent.** Where an org has the Copilot coding agent on, assigning an
-  issue to Copilot (`replaceActorsForAssignable`, REST assignees) makes GitHub write code and
-  open a PR, even from an issues-only box. The presets do not refuse this: turn the agent off
-  where the token reaches.
-- **`kubernetes-read` reads whatever the token's RBAC allows**, Secrets included if it may.
-- **`mcp` bounds endpoints and tool names, not what a tool does**: an allowed tool runs with the
-  credential's rights, on whatever arguments the box sends. Only `tools/call` is checked; other
-  methods (`resources/read`, `prompts/get`) pass on every listed endpoint.
-- **`forgejo`**: a push may create, force-push or delete any branch or tag the server doesn't
-  protect; edits reach other people's issues, PRs and comments; set `DISABLE_QUERY_AUTH_TOKEN`
-  on the server too.
+**What the presets don't bound** is the site's job, and listed in
+[docs/presets.md](docs/presets.md#what-the-presets-dont-bound) and under each preset's limits.
+In short: without `repos` a box reaches every repo the token can; label and comment writes land
+on PRs too, where org automation may act on them; assigning an issue can start GitHub's coding
+agent; `kubernetes-read` reads whatever the token's RBAC allows; `mcp` checks tool names, not
+what a tool does; `forgejo` pushes are bounded by the server's own branch and tag protection.
 
 ## Operating it
 
@@ -635,7 +573,8 @@ built-in `anthropic` host names (a name constraint: not the names under them, no
 URI or email name; probes prove it before anything is installed), one certificate per host
 (ending when the CA does, on openssl 3.4 and later), and the CA key, kept in memory only,
 destroyed before the install. The run asks once before the key exists, then makes, signs,
-checks and destroys without a pause, so the key is never there across a wait for an answer.
+checks and destroys without a pause, so the key is never there across a wait for an answer; it
+asks once more before installing.
 Nothing can sign with it afterwards; a new set is a new run.
 
 ```
@@ -720,8 +659,9 @@ path its rules don't allow), so boxed Claude can report the cause instead of gue
 - **A NAT64 prefix of your own.** The well-known `64:ff9b::/96` is denied, but `web` is IPv4 only
   anyway. If IPv6 comes back, add a network-specific NAT64 prefix to `internal-net`.
 - **A different site inside a matched TLS session.** Once the SNI matches, the HTTP `Host` is
-  encrypted. Asking `api.anthropic.com` for another Anthropic site's `Host` is refused today by
-  the CDN (403), which is its policy, not this proxy's.
+  encrypted. Asking `api.anthropic.com` for another Anthropic site's `Host` is refused by the
+  CDN (403), which is its policy, not this proxy's. An intercepted tunnel answers for its own
+  host only (421).
 - **A host name that resolves to the host itself or its LAN.** CONNECT entries are not checked
   for what they resolve to.
 - **What the presets don't bound**: see [Presets](#presets) and
@@ -760,10 +700,10 @@ path its rules don't allow), so boxed Claude can report the cause instead of gue
 | `/etc/airlock-envoy/logrotate.conf` | root, 0644 | Log rotation, run by its own timer (not `/etc/logrotate.d`) |
 | `/usr/local/share/airlock-envoy/github-graphql.lua`, `git-protect.lua`, `mcp-tools.lua`, `anthropic-intercept.lua` | root, 0644 | The GitHub GraphQL write check; the push check of `protect`; the MCP tool check; the request check of an intercepted tunnel |
 | `/var/lib/airlock-envoy/logrotate.status` | root | Log rotation's state |
-| `/etc/airlock-envoy-web/envoy.yaml` | root:airlock-envoy-web, 0640 (dir 0750) | The web Envoy's config, while a listener lists `web` (before the web account: `/etc/airlock-envoy/envoy-web.yaml`, removed by apply) |
+| `/etc/airlock-envoy-web/envoy.yaml` | root:airlock-envoy-web, 0640 (dir 0750) | The web Envoy's config, while a listener lists `web` |
 | `/etc/systemd/system/airlock-envoy-web.service.d/site.conf` | root, 0644 | Web's kernel filter: the site's `internal-net`, the resolvers allowed |
 | `/run/airlock-envoy-web/<listener>.sock` | airlock-envoy-web, 0660 (dir 0750; admin.sock 0600) | The web Envoy's socket for each web profile: only the main Envoy connects, its account being the one member of the `airlock-envoy-web` group |
-| `/var/log/airlock-envoy-web/web.jsonl` | airlock-envoy-web, 0600 (dir 0750) | The web Envoy's log (before the web account it was in `/var/log/airlock-envoy`; `install-service.sh` moves it and the rotated ones) |
+| `/var/log/airlock-envoy-web/web.jsonl` | airlock-envoy-web, 0600 (dir 0750) | The web Envoy's log |
 
 ### Units
 
