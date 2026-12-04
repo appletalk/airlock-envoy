@@ -8,8 +8,10 @@ suites, which need no podman.
 |---|---|
 | `test/run-all.sh [distro...]` | Everything at once (below) |
 | `test/install-test.sh <distro> [envoy version]` | The whole install in a systemd-booted container |
+| `make check` | `test/lint.sh`, `test/apply-parse.sh` and `test/install-all.sh`: the quick checks before a commit (no Envoy, no root) |
 | `test/lint.sh` | shellcheck over every shell script (`SHELLCHECK=<path>` if not on `PATH`) |
 | `test/apply-parse.sh` | The site file parser, no Envoy needed |
+| `test/install-all.sh` | `make install` (`install/install-all.sh`) with its installers stubbed: the steps in order, a current Envoy skipped, `YES=1`, no terminal refused |
 | `scripts/private-names-check --tree HEAD` | No site details in the tracked files, against your private pattern list (see the README's Tests) |
 | `test/private-names-check-test.sh` | The site-details checker itself, with a stand-in list |
 | `test/run-envoy.sh test/t2.conf` then `test/t2-checks.sh` | The CONNECT tunnel, from a box-shaped client |
@@ -48,9 +50,9 @@ test/run-all.sh [distro...]
 Runs the install test on Arch, Debian 13 and Ubuntu 26.04 (the default; name others to change
 it) in parallel. Alongside them it runs shellcheck, the site-details checks
 (`scripts/private-names-check --tree HEAD`, skipped without a private pattern list, and the
-checker's own tests, `test/private-names-check-test.sh`), the parser, the GraphQL check, the
+checker's own tests, `test/private-names-check-test.sh`), the parser, `install-all.sh`, the GraphQL check, the
 `protect` checks, the MCP checks (`mcp-tools-check.lua`, `mcp-e2e.sh`), the pass credential suites (`cred-backends`, `cred-e2e`), the App suites
-(`mint`, `mint-e2e`), the interception CA (`ca`), interception (`anthropic-intercept-check.lua`, `intercept-e2e`), t2 and the site checks, then prints each suite's result and time. The
+(`mint`, `mint-e2e`), the interception CA (`ca`), interception (`anthropic-intercept-check.lua`, a seeded fuzz run, `intercept-e2e`), t2 and the site checks, then prints each suite's result and time. The
 suites besides the install tests run one after another; about four minutes in all (the MCP
 end-to-end test streams for over two) on a
 20-thread workstation.
@@ -67,7 +69,8 @@ end-to-end test streams for over two) on a
 - **checks:** every suite that needs no podman, with Envoy installed by `install/install-envoy.sh`.
 - **install:** the install test on Arch, Debian 13 and Ubuntu 26.04 (`run-all.sh`'s defaults), with
   `AIRLOCK_REPO` set to a claude-airlock checkout.
-- **spike:** t2 and the site checks. The test client is built from claude-airlock's dev image.
+- **spike:** t2 and the site checks (the spike harness, below). The test client is built from
+  claude-airlock's dev image.
 
 In CI, a suite that skips because a tool is missing (exit 3) fails its step, and so does a skip
 line from the two suites that skip a part and go on (`apply-parse.sh`, `protect-e2e.sh`). The
@@ -151,9 +154,9 @@ podman build -t localhost/airlock-envoy-spike-client:test test/client
 jq . run/access.jsonl
 podman stop airlock-envoy-spike
 
-./test/run-envoy.sh test/site.conf       # the test listeners, public endpoints only
+./test/run-envoy.sh test/site.conf       # the test listeners, public endpoints only (and web)
 ./test/site-checks.sh                    # each listener reaches exactly its own list
-podman stop airlock-envoy-spike
+podman stop airlock-envoy-spike airlock-envoy-web-spike
 
 ./test/apply-parse.sh                    # the site file parser, no Envoy needed
 ```
@@ -166,9 +169,17 @@ it, including to stop Envoy.
 
 The client is the airlock image plus `socat`, run with `--network none` and only the socket
 mounted. Each check expects one exact result, and the script exits non-zero on any mismatch. A
-deliberately weakened allowlist (prefix match, case-insensitive) fails two of them. It also opens
-40 wrong-SNI tunnels at once and checks that each log line names its own tunnel. It reads only
-log lines from its own run. The checks are listed in [spike-results.md](spike-results.md).
+deliberately weakened allowlist (prefix match, case-insensitive) fails two of them. It reads only
+log lines from its own run.
+
+| Check | Expected |
+|---|---|
+| CONNECT to each allowed host on 443, by `-x` and by `HTTPS_PROXY` | tunnel, TLS end to end |
+| CONNECT to another host, another port, an IP address, `[::1]`, an uppercase name | 403 `deny-connect` |
+| plain HTTP through the proxy | 403 `deny-http` |
+| CONNECT to an allowed host with another SNI (`www.anthropic.com`, `console.anthropic.com`) | closed during the TLS handshake, logged `NR` with the SNI and joined to its CONNECT |
+| 40 wrong-SNI tunnels at once | each closed, each log line joined to its own CONNECT |
+| direct connection to an IP, DNS | fail: the client has only `lo` |
 
 To run it against the installed service instead:
 
@@ -186,6 +197,14 @@ Covers:
 - these are closed and logged, each joined to its CONNECT: a wrong SNI or no SNI on a host entry
   (to a server that would accept a handshake without one), any SNI on an address entry, and
   plain HTTP inside an allowed tunnel;
+- `web`: public hosts on 443 pass; internal names (as CONNECT host or as server name), IP
+  literals, other ports and plain HTTP are refused, and an IP literal as server name dials
+  nothing (checked in the web log);
+- plain HTTP: the presets' routes against public stand-ins (the GitHub rules, the GraphQL check,
+  `github-issues`, `forgejo`, Projects pins, `repos`, `repos-read`, several definitions of one
+  host), escaped slashes, underscore headers, a CONNECT to a plain-HTTP host, a socket upstream,
+  and a credential swapped in place reaching the next request;
+- the GraphQL rate limit, one bucket per listener;
 - one listener at its connection cap does not starve another;
 - `t-anthropic` (Claude only) and the second listener each refuse the other's hosts.
 

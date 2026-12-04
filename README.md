@@ -48,7 +48,6 @@ More detail lives in `docs/`:
 - [docs/github-app.md](docs/github-app.md): GitHub App credentials: setup, minting, revoking
 - [docs/audit-log.md](docs/audit-log.md): what each log line holds
 - [docs/testing.md](docs/testing.md): the test suites and the spike harness
-- [docs/spike-results.md](docs/spike-results.md): what the first spike found
 - [docs/claude-code-traffic.md](docs/claude-code-traffic.md): what Claude Code sends to Anthropic, and what a proxy in front of it runs into
 
 ## Install
