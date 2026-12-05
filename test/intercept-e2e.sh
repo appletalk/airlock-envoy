@@ -41,10 +41,10 @@ printf 'mint\n\n\n' > answers
 bash ca-tool mint > ca.out 2>&1 && [ -f intercept/ca.crt ] || { echo "FAIL minting the certificates:"; tail -5 ca.out; exit 1; }
 
 # The stand-in's own certificate, from a CA of its own: what Envoy's upstream leg must trust.
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout up-ca.key -out up-ca.pem -days 2 -subj /CN=upstream-test-ca 2>/dev/null
-openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout up.key -out up.csr -subj /CN=api.anthropic.com 2>/dev/null
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-384 -sha384 -nodes -keyout up-ca.key -out up-ca.pem -days 2 -subj /CN=upstream-test-ca 2>/dev/null
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-384 -sha384 -nodes -keyout up.key -out up.csr -subj /CN=api.anthropic.com 2>/dev/null
 printf 'subjectAltName=DNS:api.anthropic.com,DNS:platform.claude.com\nauthorityKeyIdentifier=keyid:always\n' > up.ext
-openssl x509 -req -in up.csr -CA up-ca.pem -CAkey up-ca.key -CAcreateserial -out up.pem -days 2 -extfile up.ext 2>/dev/null
+openssl x509 -req -sha384 -in up.csr -CA up-ca.pem -CAkey up-ca.key -CAcreateserial -out up.pem -days 2 -extfile up.ext 2>/dev/null
 python3 -I "$repo/test/intercept/upstream.py" up.pem up.key up.port up.count 2>up.err & pids+=($!)
 for _ in $(seq 50); do [ -s up.port ] && break; sleep 0.1; done
 UP=$(cat up.port)
@@ -270,9 +270,9 @@ for _ in $(seq 60); do code=$(post "$PXA" /v1/messages '{"model":"claude-test","
 # 8f. Upstream variants, each with its own short Envoy run of the same config: a certificate for
 # another name (signed by the trusted CA), a server with X25519 only (no post-quantum hybrid),
 # and an HTTP/2 server (the pass path over HTTP/2 end to end).
-openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout other.key -out other.csr -subj /CN=other.example 2>/dev/null
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-384 -sha384 -nodes -keyout other.key -out other.csr -subj /CN=other.example 2>/dev/null
 printf 'subjectAltName=DNS:other.example\n' > other.ext
-openssl x509 -req -in other.csr -CA up-ca.pem -CAkey up-ca.key -CAcreateserial -out other.pem -days 2 -extfile other.ext 2>/dev/null
+openssl x509 -req -sha384 -in other.csr -CA up-ca.pem -CAkey up-ca.key -CAcreateserial -out other.pem -days 2 -extfile other.ext 2>/dev/null
 variant() {  # variant <name> <upstream port> <check...>: Envoy on that upstream, then the check
   local name=$1 port=$2 vpid spid rc; shift 2
   mkdir -p "v-$name"

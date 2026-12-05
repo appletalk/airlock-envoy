@@ -684,7 +684,7 @@ printf 'not a key\n' > "$work/store/work/app-key"
 out="$(cred unlock 2>&1)"; [[ "$out" == *"not a PEM private key"* ]] && ok "unlock: an App entry that isn't a key stops it" || fail "bad key entry: $out"
 printf -- '-----BEGIN PRIVATE KEY-----\nnot base64 at all\n-----END PRIVATE KEY-----\n' > "$work/store/work/app-key"
 out="$(cred unlock 2>&1)"; [[ "$out" == *"not an unencrypted RSA private key"* ]] && ok "receive: a key openssl can't read refused" || fail "bad pem: $out"
-openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$work/store/work/app-key" 2>/dev/null
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -out "$work/store/work/app-key" 2>/dev/null
 out="$(cred unlock 2>&1)"; [[ "$out" == *"not an unencrypted RSA private key"* ]] && ok "receive: an EC key refused (an App's key is RSA)" || fail "EC key: $out"
 ! root add-app a9 --app-id 1 --org example-org --key file < "$work/store/work/app-key" >/dev/null 2>&1 \
   && ! root add-app a9 --app-id 1 --org example-org --key file --ca /tmp/x.pem < "$work/app.pem" >/dev/null 2>&1 \

@@ -2963,7 +2963,7 @@ render /dev/null > "$work/validate.yaml"
 if [ "$(id -u)" != 0 ] && icept_any; then
   command -v openssl >/dev/null || die "checking an intercept line as a non-root user needs openssl (for stand-in certificates)"
   mkdir -p "$work/icept"
-  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$work/icept/k" -out "$work/icept/c" -days 1 -subj /CN=stand-in 2>/dev/null \
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-384 -nodes -keyout "$work/icept/k" -out "$work/icept/c" -days 1 -subj /CN=stand-in 2>/dev/null \
     || die "could not make stand-in certificates for the check"
   for h in $ICEPT_HOSTS; do
     { printf 'resources:\n- "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.Secret\n  name: "intercept-%s"\n  tls_certificate:\n' "$h"

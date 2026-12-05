@@ -20,10 +20,10 @@ fail() { echo "FAIL $1"; fails=$((fails+1)); }
 UP=18543 PX=18101
 cd "$work" || exit
 
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout ca.key -out ca.pem -days 2 -subj /CN=test-ca 2>/dev/null
-openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout srv.key -out srv.csr -subj /CN=api.example.com 2>/dev/null
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-384 -sha384 -nodes -keyout ca.key -out ca.pem -days 2 -subj /CN=test-ca 2>/dev/null
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-384 -sha384 -nodes -keyout srv.key -out srv.csr -subj /CN=api.example.com 2>/dev/null
 printf 'subjectAltName=DNS:api.example.com\n' > san.ext
-openssl x509 -req -in srv.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out srv.pem -days 2 -extfile san.ext 2>/dev/null
+openssl x509 -req -sha384 -in srv.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out srv.pem -days 2 -extfile san.ext 2>/dev/null
 cat > up.py <<'PY'
 import http.server, ssl, sys
 class H(http.server.BaseHTTPRequestHandler):

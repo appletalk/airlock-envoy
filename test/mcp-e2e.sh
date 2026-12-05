@@ -24,10 +24,10 @@ fail() { echo "FAIL $1"; fails=$((fails+1)); }
 UP=18643 PX=18201 LONG=${LONG:-130}
 cd "$work" || exit
 
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout ca.key -out ca.pem -days 2 -subj /CN=test-ca 2>/dev/null
-openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout srv.key -out srv.csr -subj /CN=mcp.example.com 2>/dev/null
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-384 -sha384 -nodes -keyout ca.key -out ca.pem -days 2 -subj /CN=test-ca 2>/dev/null
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-384 -sha384 -nodes -keyout srv.key -out srv.csr -subj /CN=mcp.example.com 2>/dev/null
 printf 'subjectAltName=DNS:mcp.example.com\n' > san.ext
-openssl x509 -req -in srv.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out srv.pem -days 2 -extfile san.ext 2>/dev/null
+openssl x509 -req -sha384 -in srv.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out srv.pem -days 2 -extfile san.ext 2>/dev/null
 python3 -I "$repo/test/mcp-up.py" "$UP" srv.pem srv.key 2>up.err & pids+=($!)
 
 # The tool and apply, their paths moved here (see cred-backends.sh).

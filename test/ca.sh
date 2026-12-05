@@ -111,15 +111,16 @@ txt="$(openssl x509 -noout -text -in "$D/ca.crt")"
 [[ "$txt" == *"CA:TRUE, pathlen:0"* ]] && [[ "$txt" == *"Certificate Sign, CRL Sign"* ]] && [[ "$txt" == *"TLS Web Server Authentication"* ]] \
   && [[ "$txt" == *"X509v3 Name Constraints: critical"* ]] && [[ "$txt" == *"DNS:api.anthropic.com"* ]] && [[ "$txt" == *"DNS:platform.claude.com"* ]] \
   && [[ "$txt" == *"DNS:.api.anthropic.com"* ]] && [[ "$txt" == *"DNS:.platform.claude.com"* ]] \
-  && [[ "$txt" == *"IP:0.0.0.0/0.0.0.0"* ]] && [[ "$txt" == *"IP:0:0:0:0:0:0:0:0/0:0:0:0:0:0:0:0"* ]] && [[ "$txt" == *"prime256v1"* ]] && [[ "$txt" == *"Subject Key Identifier"* ]] \
-  && ok "CA: P-256, pathlen 0, cert signing, serverAuth only, critical name constraints (the hosts; every IP excluded), SKI" || fail "CA extensions: $txt"
+  && [[ "$txt" == *"IP:0.0.0.0/0.0.0.0"* ]] && [[ "$txt" == *"IP:0:0:0:0:0:0:0:0/0:0:0:0:0:0:0:0"* ]] && [[ "$txt" == *"secp384r1"* ]] && [[ "$txt" == *"ecdsa-with-SHA384"* ]] && [[ "$txt" == *"Subject Key Identifier"* ]] \
+  && ok "CA: P-384 (ECDSA-SHA384), pathlen 0, cert signing, serverAuth only, critical name constraints (the hosts; every IP excluded), SKI" || fail "CA extensions: $txt"
 for h in api.anthropic.com platform.claude.com; do
   lt="$(leaf "$h" | openssl x509 -noout -text)"
   leaf "$h" | openssl verify -x509_strict -purpose sslserver -verify_hostname "$h" -CAfile "$D/ca.crt" >/dev/null 2>&1 \
     && [[ "$lt" == *"DNS:$h"* ]] && [[ "$lt" != *"DNS:$h, "* ]] && [[ "$lt" == *"CA:FALSE"* ]] && [[ "$lt" == *"Authority Key Identifier"* ]] \
     && [[ "$lt" == *"X509v3 Key Usage: critical"*"Digital Signature"* ]] && [[ "$lt" == *"TLS Web Server Authentication"* ]] \
+    && [[ "$lt" == *"secp384r1"* ]] && [[ "$lt" == *"ecdsa-with-SHA384"* ]] \
   && [ "$(( ($(date -d "$(leaf "$h" | openssl x509 -noout -enddate | cut -d= -f2)" +%s) - $(date +%s)) / 86400 ))" -le 90 ] \
-    && ok "$h: verifies strictly against ca.crt, its name the only SAN, not a CA, AKI, digitalSignature only, serverAuth, 90 days" || fail "$h leaf: $lt"
+    && ok "$h: verifies strictly against ca.crt, P-384 key signed with SHA-384, its name the only SAN, not a CA, AKI, digitalSignature only, serverAuth, 90 days" || fail "$h leaf: $lt"
 done
 end_ca="$(date -d "$(openssl x509 -noout -enddate -in "$D/ca.crt" | cut -d= -f2)" +%s)"
 d=$(( (end_ca - $(date +%s)) / 86400 ))
@@ -224,14 +225,14 @@ out="$(ca status 2>&1)"
 # --- a set expired by the real clock (made by hand, with the tool's extensions) -----------------
 mkdir -p "$work/old" && (
   cd "$work/old" || exit 1
-  openssl req -x509 -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -sha256 -nodes -keyout ca.key -out ca.crt \
+  openssl req -x509 -new -newkey ec -pkeyopt ec_paramgen_curve:P-384 -sha384 -nodes -keyout ca.key -out ca.crt \
     -not_before 20250101000000Z -not_after 20250201000000Z -subj /CN=old \
     -addext "basicConstraints=critical,CA:TRUE,pathlen:0" -addext "keyUsage=critical,keyCertSign,cRLSign" \
     -addext "subjectKeyIdentifier=hash" -addext "nameConstraints=critical,permitted;DNS:api.anthropic.com,permitted;DNS:platform.claude.com" || exit 1
   for h in api.anthropic.com platform.claude.com; do
     printf 'subjectAltName=DNS:%s\nextendedKeyUsage=serverAuth\nkeyUsage=critical,digitalSignature\nbasicConstraints=critical,CA:FALSE\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid:always\n' "$h" > ext
-    openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$h.key" -out "$h.csr" -subj "/CN=$h" || exit 1
-    openssl x509 -req -sha256 -in "$h.csr" -CA ca.crt -CAkey ca.key -not_before 20250101000000Z -not_after 20250201000000Z \
+    openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-384 -sha384 -nodes -keyout "$h.key" -out "$h.csr" -subj "/CN=$h" || exit 1
+    openssl x509 -req -sha384 -in "$h.csr" -CA ca.crt -CAkey ca.key -not_before 20250101000000Z -not_after 20250201000000Z \
       -extfile ext -out "$h.crt" || exit 1
     { printf 'resources:\n- "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.Secret\n  name: "intercept-%s"\n  tls_certificate:\n' "$h"
       printf '    certificate_chain: { inline_string: "%s" }\n' "$(awk '{ printf "%s\\n", $0 }' "$h.crt")"
@@ -401,7 +402,7 @@ answer 'mint\nrotate\n'; ca rotate >/dev/null 2>&1; cp "$work/set1/ca.crt" "$D/c
 out="$(ca status 2>&1)"; c="$(ca check 2>&1)"; rc=$?
 [[ "$out" == *"BROKEN: not-issued-by-ca.crt"* ]] && [ "$rc" = 2 ] && ok "leaves of one CA, ca.crt of another (a rotate killed midway): broken, exit 2" || fail "mixed set (rc $rc): $out"
 cp -a "$work/set1/." "$D/"
-k2="$(mktemp)"; openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$k2" 2>/dev/null
+k2="$(mktemp)"; openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -out "$k2" 2>/dev/null
 other="$(awk '{ printf "%s\\n", $0 }' "$k2")"; rm -f "$k2"
 sed -i "s#^    private_key: { inline_string: \".*\" }\$#    private_key: { inline_string: \"$other\" }#" "$D/api.anthropic.com.yaml"
 out="$(ca status 2>&1)"; ca check >/dev/null 2>&1; rc=$?

@@ -1325,7 +1325,7 @@ fi
 # Every combination of the levers validates, against a set of certificates made here.
 if envoy="$(command -v envoy)" && command -v openssl >/dev/null; then
   mkdir -p "$work/icept"
-  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$work/icept/k" -out "$work/icept/c" -days 2 -subj /CN=t 2>/dev/null
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-384 -sha384 -nodes -keyout "$work/icept/k" -out "$work/icept/c" -days 2 -subj /CN=t 2>/dev/null
   for h in api.anthropic.com platform.claude.com; do
     { printf 'resources:\n- "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.Secret\n  name: "intercept-%s"\n  tls_certificate:\n' "$h"
       printf '    certificate_chain: { inline_string: "%s" }\n' "$(awk '{ printf "%s\\n", $0 }' "$work/icept/c")"

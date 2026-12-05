@@ -25,10 +25,10 @@ UP=18443 PX=18001
 # The site names git.example.com (apply refuses loopback); the rendered cluster is then
 # pointed at 127.0.0.1, with the name kept for SNI and the certificate check.
 cd "$work" || exit
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout ca.key -out ca.pem -days 2 -subj /CN=test-ca 2>/dev/null
-openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout srv.key -out srv.csr -subj /CN=git.example.com 2>/dev/null
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-384 -sha384 -nodes -keyout ca.key -out ca.pem -days 2 -subj /CN=test-ca 2>/dev/null
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-384 -sha384 -nodes -keyout srv.key -out srv.csr -subj /CN=git.example.com 2>/dev/null
 printf 'subjectAltName=DNS:git.example.com\n' > san.ext
-openssl x509 -req -in srv.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out srv.pem -days 2 -extfile san.ext 2>/dev/null
+openssl x509 -req -sha384 -in srv.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out srv.pem -days 2 -extfile san.ext 2>/dev/null
 mkdir -p srv/alice
 for r in tools open; do git init -q --bare -b main "srv/alice/$r.git"; git -C "srv/alice/$r.git" config http.receivepack true; done
 cat > up.py <<'PY'

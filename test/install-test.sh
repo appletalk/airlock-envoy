@@ -669,12 +669,12 @@ ck "github-api under the unit's MemoryDenyWriteExecute ($(x systemctl show -p Me
 KIP="$(x awk '/32 host LOCAL/ && p !~ /^127\./ { print p; exit } { p = $2 }' /proc/net/fib_trie)"
 x sh -c 'mkdir -p /root/k && cd /root/k && printf "%s\n" "[req]" "distinguished_name=dn" "x509_extensions=v3" "[dn]" "[v3]" \
     "basicConstraints=critical,CA:TRUE" "keyUsage=critical,keyCertSign,cRLSign" "subjectKeyIdentifier=hash" > ca.cnf
-  for c in ca other; do openssl req -x509 -config ca.cnf -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout $c.key -out $c.pem -days 2 -subj /CN=t-$c 2>/dev/null; done
-  openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout srv.key -out srv.csr -subj /CN=kube 2>/dev/null
+  for c in ca other; do openssl req -x509 -config ca.cnf -newkey ec -pkeyopt ec_paramgen_curve:P-384 -sha384 -nodes -keyout $c.key -out $c.pem -days 2 -subj /CN=t-$c 2>/dev/null; done
+  openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-384 -sha384 -nodes -keyout srv.key -out srv.csr -subj /CN=kube 2>/dev/null
   printf "basicConstraints=CA:FALSE\nsubjectAltName=IP:%s\n" "$0" > ip.ext
   printf "basicConstraints=CA:FALSE\nsubjectAltName=DNS:kubernetes\n" > dns.ext
-  openssl x509 -req -in srv.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out srv.pem -days 1 -extfile ip.ext 2>/dev/null
-  openssl x509 -req -in srv.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out nosan.pem -days 1 -extfile dns.ext 2>/dev/null
+  openssl x509 -req -sha384 -in srv.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out srv.pem -days 1 -extfile ip.ext 2>/dev/null
+  openssl x509 -req -sha384 -in srv.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out nosan.pem -days 1 -extfile dns.ext 2>/dev/null
   printf "%s\n" "#!/bin/bash" "h=" "while IFS= read -r l; do l=\${l%\$'"'"'\\r'"'"'}; [ -n \"\$l\" ] || break; h+=\"\$l\"\$'"'"'\\n'"'"'; done" \
     "printf '"'"'HTTP/1.1 200 OK\\r\\nContent-Type: text/plain\\r\\nContent-Length: %d\\r\\nConnection: close\\r\\n\\r\\n%s'"'"' \"\${#h}\" \"\$h\"" > echo.sh
   chmod 0755 echo.sh' "$KIP"
