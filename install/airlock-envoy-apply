@@ -3109,7 +3109,7 @@ if any_web; then
     # A file the rewrite didn't fully catch (hand-edited, an unknown older version) would not
     # start as the web account: no rollback copy then, said here, rather than one that fails.
     if grep -q '/var/log/airlock-envoy/' "$work/envoy-web.yaml.prev" \
-       || grep -v 'airlock-envoy-web/admin\.sock' "$work/envoy-web.yaml.prev" | grep -q 'path: /run/airlock-envoy-web/.*mode: 0600'; then
+       || grep -q 'path: /run/airlock-envoy-web/.*mode: 0600' <<< "$(grep -v 'airlock-envoy-web/admin\.sock' "$work/envoy-web.yaml.prev")"; then
       echo "    note: $OLD_WEB_CONF is not in the layout this version knows; if this apply fails, web stays down until a good apply"
       rm -f "$work/envoy-web.yaml.prev"
     fi

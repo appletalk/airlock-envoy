@@ -157,7 +157,7 @@ else echo "skip socket in a group-writable dir: none on this host (the walk's mo
 # each patch is checked to have applied.
 walkcopy() {  # walkcopy <name> <sed expressions...>: a patched copy of install/ at $work/<name>
   local n=$1 e; shift
-  rm -rf "${work:?}/$n"; mkdir -p "$work/$n"; cp -r install "$work/$n/"
+  rm -rf "${work:?}/$n"; mkdir -p "$work/$n"; cp -R install "$work/$n/"
   for e in "$@"; do
     sed -i "$e" "$work/$n/install/airlock-envoy-apply"
   done

@@ -214,7 +214,7 @@ fp2="$(openssl x509 -noout -fingerprint -sha256 -in "$D/ca.crt")"
   && ok "rotate --days 30: a new CA, the old CA no longer verifies the leaves; a failed publish only warns" || fail "rotate (rc $rc): $out"
 out="$(ca check 2>&1)"; rc=$?
 [ "$rc" = 0 ] && [[ "$out" == *"(29 days)"* || "$out" == *"(30 days)"* ]] && ok "check after rotate: 30 days" || fail "check after rotate (rc $rc): $out"
-rm -f "$D"/*; out="$(ca rotate --dry-run 2>&1)"; rc=$?
+rm -f "${D:?}"/*; out="$(ca rotate --dry-run 2>&1)"; rc=$?
 answer 'mint\nrotate\n'; out="$(ca rotate 2>&1)"; rc=$?
 [ "$rc" != 0 ] && [[ "$out" == *"no set installed yet"* ]] && ok "rotate with no set: refused (mint)" || fail "rotate with no set (rc $rc): $out"
 out="$(ca check 2>&1)"; rc=$?
@@ -418,7 +418,7 @@ out="$(ca status 2>&1)"; ca check >/dev/null 2>&1; rc=$?
 cp -a "$work/set1/." "$D/"; echo garbage > "$D/ca.crt"
 out="$(ca status 2>&1)"; ca check >/dev/null 2>&1; rc=$?
 [[ "$out" == *"CA        unreadable"* ]] && [ "$rc" = 2 ] && ok "a corrupt ca.crt: unreadable (not missing), exit 2" || fail "corrupt ca.crt (rc $rc): $out"
-rm -f "$D"/*; : > "$D/.new.Zz9"
+rm -f "${D:?}"/*; : > "$D/.new.Zz9"
 out="$(ca status 2>&1)"
 [[ "$out" == *"stray"*".new.Zz9"* ]] && ok "only a leftover .new file: status names it (not \"no CA minted\")" || fail ".new only: $out"
 rm -f "$D/.new.Zz9"; cp -a "$work/set1/." "$D/"
@@ -439,7 +439,7 @@ answer 'mint\nrotate\n'; out="$(FAIL_AFTER_INSTALL=1 bash "$work/ca" rotate 2>&1
 [ "$rc" != 0 ] && [[ "$out" == *"failed after the install: the new set is in place"* ]] && [ "$(states "$out")" = 1 ] \
   && [ "$(openssl x509 -noout -fingerprint -sha256 -in "$D/ca.crt")" != "$fp1" ] && ca check >/dev/null 2>&1 \
   && ok "an error once the set is in place: says it is in place, once" || fail "error after install (rc $rc): $out"
-rm -f "$D"/*
+rm -f "${D:?}"/*
 answer 'mint\n\n\n'; out="$(FAIL_MV=api.anthropic.com bash "$work/ca" mint 2>&1)"; rc=$?
 [ "$rc" != 0 ] && [[ "$out" == *"before anything was in place: nothing was installed; run airlock-envoy-ca mint again"* ]] && [ "$(states "$out")" = 1 ] \
   && [ -z "$(ls -A "$D")" ] && [[ "$(ca status)" == "no interception CA minted"* ]] \

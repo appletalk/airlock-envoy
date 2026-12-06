@@ -38,7 +38,7 @@ trap 'rm -rf "$work"' EXIT
 export GNUPGHOME="$work/gnupg"
 mkdir -m 0700 "$GNUPGHOME"
 gpg --batch --quiet --import "$here/envoy-release-key.asc"
-gpg --batch --with-colons --fingerprint | awk -F: '$1 == "fpr" { print $10; exit }' | grep -qx "$FPR" \
+grep -qx "$FPR" <<< "$(gpg --batch --with-colons --fingerprint | awk -F: '$1 == "fpr" { print $10; exit }')" \
   || { echo "the bundled key is not $FPR" >&2; exit 1; }
 
 echo "==> Downloading Envoy $ver ($arch)"

@@ -584,7 +584,7 @@ case "$cmd" in
       # No apply at the same time (it could install a mint.conf naming the App, or check it).
       exec 6>> "$APPLY_LOCK"
       flock -n 6 || die "an airlock-envoy-apply is running: try again (nothing was changed)"
-      ! apps_in_conf | grep -qxF -- "$1" || die "app $1 is in use: take its lines out of the site file and apply first (nothing was changed)"
+      ! grep -qxF -- "$1" <<< "$(apps_in_conf)" || die "app $1 is in use: take its lines out of the site file and apply first (nothing was changed)"
       # Its tokens are revoked with its definition: a run first sweeps what is still recorded
       # (lines gone), at the network's pace and without this lock, so lock, boot and the
       # expiry never wait on it; then, under both locks, the mint account says whether any is left.
@@ -608,7 +608,7 @@ case "$cmd" in
       done
       [ "$mlock" = 1 ] || die "a mint run holds its lock: try again (nothing was changed)"
       [ "$(appdef "$1")" = "$def" ] || die "app $1 changed meanwhile (add-app?): nothing was changed"
-      ! apps_in_conf | grep -qxF -- "$1" || die "app $1 is in use: take its lines out of the site file and apply first (nothing was changed)"
+      ! grep -qxF -- "$1" <<< "$(apps_in_conf)" || die "app $1 is in use: take its lines out of the site file and apply first (nothing was changed)"
       rc=0; left=$(timeout 5 setpriv --reuid="$MINT_USER" --regid="$MINT_USER" --clear-groups --no-new-privs -- /bin/bash -c 'source <(cat <&4)' airlock-envoy-mint forget "$1" 4< "$(mint_tool)" 6>&- 7<&- 9>&- 2>/dev/null | head -c 32) || rc=$?
       case "$rc:$left" in
         0:0) ;;
@@ -932,7 +932,7 @@ case "$cmd" in
       [ "$line" != "-----END CERTIFICATE-----" ] || { blocks+=("$cur"); cur=""; }
     done <<< "$pem"
     for b in "${blocks[@]}"; do
-      openssl x509 -noout -ext basicConstraints <<< "$b" 2>/dev/null | grep -q 'CA:TRUE' \
+      grep -q 'CA:TRUE' <<< "$(openssl x509 -noout -ext basicConstraints <<< "$b" 2>/dev/null)" \
         || die "a certificate does not parse, or is not a CA (basicConstraints CA:TRUE); nothing was changed"
       fps+="$(openssl x509 -noout -fingerprint -sha256 -subject <<< "$b")"$'\n'
     done
