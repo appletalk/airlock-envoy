@@ -18,7 +18,8 @@
 #       the same, replacing the set in place (installing needs the word "rotate"). Envoy
 #       reads the new leaves within a second, so every box that still trusts the old CA
 #       fails its TLS check from then on, until it restarts and reads the new one
-#   airlock-envoy-ca status     as root: the set (CA fingerprint, expiry, each leaf), whether it
+#   airlock-envoy-ca status     as root: the set (CA fingerprint, expiry, each leaf; key type and
+#                               signature algorithm of each certificate), whether it
 #                               is whole (exit 1 if not), which certificate Envoy serves, and a
 #                               key directory a killed run left in /dev/shm (exit 1)
 #   airlock-envoy-ca check      as root (airlock-envoy-ca-check.timer, daily): exit 0 fine or no
@@ -93,6 +94,27 @@ end_epoch() {  # stdin: a certificate (an empty date would read as today's midni
 }
 serial_of() { openssl x509 -noout -serial | cut -d= -f2 | tr 'A-F' 'a-f' | sed 's/^0*//'; }
 fingerprint() { openssl x509 -noout -fingerprint -sha256 -in "$1" | cut -d= -f2; }
+# The key type and signature algorithm of a certificate (stdin), as two words for inspect's lines
+# (a space inside one is "_"): ECDSA_P-384 ecdsa-with-SHA384, RSA_4096 sha256WithRSAEncryption, or
+# the algorithm's own name for any other key.
+key_of() {
+  local t alg curve bits sig key
+  t="$(openssl x509 -noout -text 2>/dev/null)" || { echo "unknown unknown"; return 0; }
+  alg="$(sed -n '/^ *Public Key Algorithm: */{s///p;q}' <<< "$t")"
+  sig="$(sed -n '/^ *Signature Algorithm: */{s///p;q}' <<< "$t")"
+  case "$alg" in
+    id-ecPublicKey)
+      curve="$(sed -n '/^ *NIST CURVE: */{s///p;q}' <<< "$t")"
+      [ -n "$curve" ] || curve="$(sed -n '/^ *ASN1 OID: */{s///p;q}' <<< "$t")"
+      key="ECDSA ${curve:-unknown-curve}" ;;
+    rsaEncryption)
+      bits="$(sed -n '/^ *Public-Key: *(\([0-9]*\) bit)$/{s//\1/p;q}' <<< "$t")"
+      key="RSA ${bits:-unknown-size}" ;;
+    *) key="${alg:-unknown}" ;;
+  esac
+  printf '%s %s\n' "$(word "$key")" "$(word "${sig:-unknown}")"
+}
+word() { local w="${1//[^A-Za-z0-9.-]/_}"; printf '%s' "${w:0:64}"; }   # one safe word, at most 64
 days_left() { echo $(( ($1 - $(now)) / 86400 )); }   # whole days left (0 in the last day, and just after)
 # Envoy's loaded certificates (admin /certs); nothing when there is no admin socket (Envoy not
 # running); "unreachable" when there is one and it doesn't answer (Envoy hung, or a permission
@@ -104,12 +126,13 @@ envoy_certs() {
 
 # Facts about the installed set, one line each, for status and check:
 #   none | ca <fingerprint> <end epoch> | leaf <host> ok <end epoch> <serial> | leaf <host> bad <why>
+#   cakey <key> <signature> | leafkey <host> <key> <signature> (after ca / leaf ok; key_of's words)
 #   envoy <host> serves|other|absent|unreachable | stray <file>
 inspect() {
   local h f b pem end out certs
   [ -e "$DIR/ca.crt" ] || compgen -G "$DIR/*.yaml" >/dev/null || compgen -G "$DIR/.new.*" >/dev/null || { echo none; return; }
   if [ ! -f "$DIR/ca.crt" ]; then echo "ca missing"
-  elif end="$(end_epoch < "$DIR/ca.crt" 2>/dev/null)"; then echo "ca $(fingerprint "$DIR/ca.crt") $end"
+  elif end="$(end_epoch < "$DIR/ca.crt" 2>/dev/null)"; then echo "ca $(fingerprint "$DIR/ca.crt") $end"; echo "cakey $(key_of < "$DIR/ca.crt")"
   else echo "ca unreadable"; fi
   certs="$(envoy_certs)"
   for h in "${HOSTS[@]}"; do
@@ -127,6 +150,7 @@ inspect() {
     [ "$(openssl x509 -noout -pubkey <<< "$pem")" = "$(leaf_key_pub "$h")" ] || { echo "leaf $h bad key-mismatch"; continue; }
     local serial; serial="$(serial_of <<< "$pem")"
     echo "leaf $h ok $end $serial"
+    echo "leafkey $h $(key_of <<< "$pem")"
     if [ -z "$certs" ]; then echo "envoy $h absent"
     elif [ "$certs" = unreachable ]; then echo "envoy $h unreachable"
     elif grep -qiE "\"serial_number\": *\"0*$serial\"" <<< "$certs"; then echo "envoy $h serves"
@@ -162,6 +186,8 @@ cmd_status() {
                absent) printf 'envoy     %-24s not loaded (no listener intercepts, or Envoy is down)\n' "$a" ;;
                unreachable) printf 'envoy     %-24s UNKNOWN: the admin socket %s does not answer\n' "$a" "$ADMIN" ;;
              esac ;;
+      cakey) printf '          key %s, signed %s\n' "${a//_/ }" "${b//_/ }" ;;
+      leafkey) printf '          key %s, signed %s\n' "${b//_/ }" "${c//_/ }" ;;
       stray) echo "stray     $DIR/$a (not part of a set; an interrupted run? remove it)" ;;
     esac
   done < <(inspect)

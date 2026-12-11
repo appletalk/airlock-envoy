@@ -141,6 +141,9 @@ fp1="$(openssl x509 -noout -fingerprint -sha256 -in "$D/ca.crt")"
 out="$(ca status 2>&1)"
 [[ "$out" == *"${fp1#*=}"* ]] && [[ "$out" == *"leaf      api.anthropic.com"*"serial"* ]] && [[ "$out" != *BROKEN* ]] && [[ "$out" != *PRIVATE* ]] \
   && [[ "$out" == *"not loaded"* ]] && ok "status: the CA's fingerprint, each leaf, Envoy not loaded, no key printed" || fail "status: $out"
+[ "$(grep -cx '          key ECDSA P-384, signed ecdsa-with-SHA384' <<< "$out")" = 3 ] \
+  && [ "$(sed -n '3p;5p' <<< "$out" | grep -c 'key ECDSA P-384, signed ecdsa-with-SHA384')" = 2 ] \
+  && ok "status: key type and signature under the CA and each leaf (ECDSA P-384, ecdsa-with-SHA384)" || fail "status key lines: $out"
 out="$(ca check 2>&1)"; rc=$?
 [ "$rc" = 0 ] && [[ "$out" == "interception CA valid until "*" days)" ]] && ok "check: exit 0, valid" || fail "check (rc $rc): $out"
 answer 'mint\n\n\n'

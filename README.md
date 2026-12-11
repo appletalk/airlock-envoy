@@ -580,7 +580,7 @@ Nothing can sign with it afterwards; a new set is a new run.
 ```
 airlock-envoy-ca mint --dry-run     # every step and its commands; changes nothing
 sudo airlock-envoy-ca mint          # steps through, on a terminal; 90 days (--days)
-sudo airlock-envoy-ca status        # fingerprint, expiry, each leaf, what Envoy serves
+sudo airlock-envoy-ca status        # fingerprint, expiry, each leaf, key and signature types, what Envoy serves
 sudo airlock-envoy-ca rotate        # a new set in place: boxes trusting the old CA fail until restarted
 ```
 
