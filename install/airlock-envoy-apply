@@ -3038,6 +3038,8 @@ listing | sort > "$work/new"
 if [ -r "$ETC/allowed" ]; then grep -v '^#' "$ETC/allowed" | sort > "$work/old"; else : > "$work/old"; fi
 changes="$(comm -3 "$work/old" "$work/new" | awk -F'\t' '{ if ($1 != "") print "  - " $1; else print "  + " $2 }')"
 echo "==> Listeners: ${LISTENERS[*]}"
+# (destinations, and the settings that change what a listener does: clients, interception,
+# socket-owner, log-journal; the header's wording is parsed by deploy tooling downstream, keep it)
 if [ -n "$changes" ]; then echo "==> Allowed destinations (+ added, - removed):"; printf '%s\n' "$changes"
 elif [ -r "$ETC/allowed" ]; then echo "==> Allowed destinations: no change"
 else echo "==> Allowed destinations (nothing applied yet):"; sed 's/^/  + /' "$work/new"; fi
@@ -3098,7 +3100,11 @@ for l in "${SOCKETS[@]}"; do
   f="$(socket_dropin_path "$l")"
   { [ -f "$f" ] && ! same "$work/$l.dropin" "$f"; } || continue
   systemctl is-active --quiet "airlock-envoy-proxy@$l.socket" || continue
-  echo "==> Listener $l: its socket is now $(sock_path "$l") (boxes set to the old one need a relaunch)"
+  if [ "$(sed -n 's/^ListenStream=//p' "$f")" = "$(sock_path "$l")" ]; then
+    echo "==> Listener $l: its socket restarts (its owner or grant changed; running boxes need a relaunch)"
+  else
+    echo "==> Listener $l: its socket is now $(sock_path "$l") (boxes set to the old one need a relaunch)"
+  fi
   # Disabled too: its drop-in on disk is still the old one until the new one is written
   # below, and a boot (sockets.target) in between must not bring it back for the old user.
   systemctl disable --quiet --now "airlock-envoy-proxy@$l.socket"
