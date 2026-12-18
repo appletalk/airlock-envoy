@@ -93,8 +93,10 @@ Plain `ubuntu` is 24.04. It runs the whole install in a systemd-booted container
 - the client's tunnel and refusals;
 - that other users cannot reach either socket, and that the log is private;
 - that the box socket survives Envoy restarts (eight in a row too) and a reinstall;
+- `socket-owner client`: the socket the client's own (0600, no ACL), its tunnel, who cannot
+  connect, a mode the client opens up admitting nobody, and the way back to the default;
 - with `AIRLOCK_REPO=<claude-airlock checkout>`: that claude-airlock's own socket check accepts
-  it.
+  it (and, for a client-owned socket, only as the proxy's socket).
 
 **Site listeners:**
 

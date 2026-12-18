@@ -34,11 +34,13 @@ A line of its own, anywhere in the file. It names the one user whose boxes may c
 listener with a socket has exactly one; a listener only included by others has none (see below).
 
 **Where the socket goes.** `/run/airlock-envoy/<user>/<listener>.sock`, in a directory only that
-uid may enter (root's, 0700 with an ACL), with an ACL on the socket for that uid alone.
+uid may enter (root's, 0700 with an ACL), with an ACL on the socket for that uid alone (or,
+with [`socket-owner client`](#socket-owner), the socket that uid's own).
 
-- An ACL by uid, not a group. A box's processes all carry their user's primary group (rootless
-  podman's keep-id keeps it), so a group would admit every uid in that user's boxes, not only
-  the one the agent runs as.
+- An ACL by uid, not a group. A rootless container drops its user's supplementary groups, so a
+  group made for the purpose would not work; and the user's primary group, which a box's
+  processes do keep under rootless podman's keep-id, would admit more than the one uid the
+  agent runs as.
 - The directory is root's, so nothing running as the user can swap the socket.
 - Names are not secret. Other users see user and listener names (in `/run/airlock-envoy/`, the
   units' drop-ins, systemd), but cannot enter, list or connect.
@@ -147,7 +149,17 @@ socket and ignores ACLs (gVisor): there the ACL grant on a socket owned by Envoy
 refused inside the sandbox.
 
 - Owning the socket lets the client change its mode, not move or replace it (the directory is
-  root's), and no other account can enter the directory to use a mode it opened.
+  root's), and on the host no other account can enter the directory to use a mode it opened.
+- What the owner gains is no new reach (a client may connect, so it can always relay for
+  others with a process of its own), but two ways to do it with no process behind them, until
+  the socket next restarts:
+  - It may hard-link the socket into a directory it can write on the same filesystem, and open
+    the link's mode to other accounts (the kernel's `fs.protected_hardlinks` refuses that link
+    to anyone but the owner). The user's own runtime directory is a filesystem of its own; a
+    world-writable directory on `/run`'s filesystem (`/run/lock` on some distributions) is not.
+    Check as the client: `find /run -xdev -type d -writable`.
+  - A box is given the socket file, not the directory, so a mode the client opens on the host
+    admits the other uids inside that user's boxes.
 - The launcher must accept a proxy socket owned by its own user (claude-airlock does when the
   directory is one only root writes; an older one refuses to launch). Update it first.
 - Changing the line restarts every box socket: running boxes need a relaunch.

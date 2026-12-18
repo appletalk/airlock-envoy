@@ -705,7 +705,7 @@ status_units() {  # what systemd and /run say; needs no access to $ETC (nor, as 
   echo "==> Box sockets:"
   # The socket units systemd knows (with the path each listens on), and the socket files there
   # are (a user without D-Bus sees only the files, and only in a directory it may enter: its own).
-  local p u f
+  local p u f own
   local -A path=()
   while read -r l p; do
     [[ "$l" =~ ^[a-z][a-z0-9-]*$ ]] || continue
@@ -725,7 +725,9 @@ status_units() {  # what systemd and /run say; needs no access to $ETC (nor, as 
       st="${st:-unknown} (${p%/*} is not yours to enter)"
     elif [ -z "$p" ] || ! [ -S "$p" ]; then st="${st:-gone} (no socket file)"; fi
     acl="$(getfacl -cp "$p" 2>/dev/null | sed -n 's/^user:\([^:][^:]*\):rw-$/\1/p' | tr "\n" " " || true)"
-    printf '    %-48s %-10s %s\n' "${p:-$l (no path)}" "${st:-unknown}" "${u:+user: $u}${acl:+, ACL: $acl}"
+    # socket-owner client: no ACL entry to show, the socket is the user's own
+    own=""; [ -z "$u" ] || [ "$(stat -c %U "$p" 2>/dev/null || true)" != "$u" ] || own=", owner: $u"
+    printf '    %-48s %-10s %s\n' "${p:-$l (no path)}" "${st:-unknown}" "${u:+user: $u}${acl:+, ACL: $acl}$own"
   done
 }
 if [ "$mode" = status ]; then
@@ -2787,9 +2789,14 @@ resolvers() {  # nameserver addresses in /etc/resolv.conf, all of them (Envoy's 
 # With `socket-owner client` the socket is that uid's own, mode 0600 and no ACL: the same one
 # uid, for a runtime that reads only owner, group and mode on a mounted socket and ignores ACLs
 # (gVisor), where the ACL grant is refused in the sandbox. Owning the socket lets the client
-# change its mode, not move or replace it (the directory is root's), and nobody else can
-# enter the directory to use a mode it opened. The relay is handed the listening socket by
-# systemd, so Envoy's account needs no access to the file.
+# change its mode, not move or replace it (the directory is root's), and on the host nobody
+# else can enter the directory to use a mode it opened. Two limits, neither a reach the
+# client lacked (it may connect, so it can relay for anyone), both without a process behind
+# them: as owner it may hard-link the socket into a directory it can write on the same
+# filesystem (the kernel refuses that to anyone but the owner), and a box gets the socket
+# file itself, not the directory, so a mode opened on the host admits the box's other uids.
+# The relay is handed the listening socket by systemd, so Envoy's account needs no access to
+# the file.
 socket_dropin_path() { printf '/etc/systemd/system/airlock-envoy-proxy@%s.socket.d/client.conf' "$1"; }
 # The interception CA beside the socket (intercept prepare or on): copied in when the socket
 # starts (at boot), gone when it stops. Its own drop-in, written for every socket whether it

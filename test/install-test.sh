@@ -992,7 +992,7 @@ ck "socket-owner client: a mode the client opens up admits nobody else (the dire
    '! x runuser -u other -- socat -u /dev/null UNIX-CONNECT:"$S" 2>/dev/null'
 if [ -n "${AIRLOCK_REPO:-}" ]; then
   r="$(x runuser -u client -- bash -c 'eval "$(sed -n "/^_airlock_socket_check() {/,/^}/p" /airlock/bin/claude-airlock)"
-    WORKSPACE=/nonexistent AIRLOCK_MOUNT_DENY=".ssh .gnupg" _airlock_socket_check '"$S"' proxy 2>&1')"
+    WORKSPACE=/nonexistent AIRLOCK_MOUNT_DENY=".ssh .gnupg" _airlock_socket_check '"$S"' proxy 2>&1' || true)"
   ck "socket-owner client: claude-airlock's proxy socket check accepts it: '$r'" '[ "$r" = "$S" ]'
   r="$(x runuser -u client -- bash -c 'eval "$(sed -n "/^_airlock_socket_check() {/,/^}/p" /airlock/bin/claude-airlock)"
     WORKSPACE=/nonexistent AIRLOCK_MOUNT_DENY=".ssh .gnupg" _airlock_socket_check '"$S"' 2>&1' || true)"

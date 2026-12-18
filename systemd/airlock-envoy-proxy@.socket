@@ -8,7 +8,8 @@ ConditionPathExists=!/etc/airlock-envoy/stopped
 # Where the socket is and who may connect come from the listener's drop-in, which
 # airlock-envoy-apply writes from the site file (airlock-envoy-proxy@<listener>.socket.d/
 # client.conf): /run/airlock-envoy/<user>/<listener>.sock, that user's directory root's and
-# entered by that uid alone, the socket's ACL that uid alone. Without the drop-in this unit
+# entered by that uid alone, the socket's ACL that uid alone (or, with `socket-owner client`,
+# the drop-in's SocketUser= makes the socket that uid's own). Without the drop-in this unit
 # has nowhere to listen and does not start.
 # Created by systemd in a root-owned directory, so neither Envoy nor anything running as
 # the client can swap it for something else (claude-airlock requires exactly this). It
