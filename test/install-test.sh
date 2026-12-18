@@ -1012,7 +1012,7 @@ ck "socket-owner back to the default: Envoy's account and the client's ACL again
 if [ -n "${AIRLOCK_REPO:-}" ]; then
   # claude-airlock's own socket check, extracted from the checkout and run as the client.
   r="$(x runuser -u client -- bash -c 'eval "$(sed -n "/^_airlock_socket_check() {/,/^}/p" /airlock/bin/claude-airlock)"
-    WORKSPACE=/nonexistent AIRLOCK_MOUNT_DENY=".ssh .gnupg" _airlock_socket_check '"$S"' 2>&1')"
+    WORKSPACE=/nonexistent AIRLOCK_MOUNT_DENY=".ssh .gnupg" _airlock_socket_check '"$S"' 2>&1' || true)"
   ck "claude-airlock's socket check accepts it: '$r'" '[ "$r" = "$S" ]'
 fi
 echo "failures: $fails"

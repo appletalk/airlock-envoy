@@ -155,12 +155,12 @@ refused inside the sandbox.
   the socket next restarts:
   - It may hard-link the socket into a directory it can write on the same filesystem, and open
     the link's mode to other accounts (the kernel's `fs.protected_hardlinks` refuses that link
-    to anyone but the owner). The user's own runtime directory is a filesystem of its own; a
-    world-writable directory on `/run`'s filesystem (`/run/lock` on some distributions) is not.
-    Check as the client: `find /run -xdev -type d -writable`.
+    to anyone but the owner). The user's own runtime directory is a mount of its own, so a link
+    there fails; any other directory the client can write on the mount that holds `/run` would
+    do. Check as the client: `find /run -xdev -type d -writable` (it should print nothing).
   - A box is given the socket file, not the directory, so a mode the client opens on the host
     admits the other uids inside that user's boxes. (claude-airlock refuses to launch with a
-    client-owned socket that is not 0600.)
+    client-owned socket that group or others can reach.)
 - The launcher must accept a proxy socket owned by its own user (claude-airlock does when the
   directory is one only root writes; an older one refuses to launch). Update it first.
 - Changing the line restarts every box socket: running boxes need a relaunch.
