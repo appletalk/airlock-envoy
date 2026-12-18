@@ -993,6 +993,12 @@ ck "socket-owner client: a mode the client opens up admits nobody else (the dire
 if [ -n "${AIRLOCK_REPO:-}" ]; then
   r="$(x runuser -u client -- bash -c 'eval "$(sed -n "/^_airlock_socket_check() {/,/^}/p" /airlock/bin/claude-airlock)"
     WORKSPACE=/nonexistent AIRLOCK_MOUNT_DENY=".ssh .gnupg" _airlock_socket_check '"$S"' proxy 2>&1' || true)"
+  ck "socket-owner client: claude-airlock refuses the socket while its mode is open to others: '$r'" '[[ "$r" == *"open to others"* ]]'
+fi
+x runuser -u client -- chmod 0600 "$S"
+if [ -n "${AIRLOCK_REPO:-}" ]; then
+  r="$(x runuser -u client -- bash -c 'eval "$(sed -n "/^_airlock_socket_check() {/,/^}/p" /airlock/bin/claude-airlock)"
+    WORKSPACE=/nonexistent AIRLOCK_MOUNT_DENY=".ssh .gnupg" _airlock_socket_check '"$S"' proxy 2>&1' || true)"
   ck "socket-owner client: claude-airlock's proxy socket check accepts it: '$r'" '[ "$r" = "$S" ]'
   r="$(x runuser -u client -- bash -c 'eval "$(sed -n "/^_airlock_socket_check() {/,/^}/p" /airlock/bin/claude-airlock)"
     WORKSPACE=/nonexistent AIRLOCK_MOUNT_DENY=".ssh .gnupg" _airlock_socket_check '"$S"' 2>&1' || true)"

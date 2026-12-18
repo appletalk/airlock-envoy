@@ -159,7 +159,8 @@ refused inside the sandbox.
     world-writable directory on `/run`'s filesystem (`/run/lock` on some distributions) is not.
     Check as the client: `find /run -xdev -type d -writable`.
   - A box is given the socket file, not the directory, so a mode the client opens on the host
-    admits the other uids inside that user's boxes.
+    admits the other uids inside that user's boxes. (claude-airlock refuses to launch with a
+    client-owned socket that is not 0600.)
 - The launcher must accept a proxy socket owned by its own user (claude-airlock does when the
   directory is one only root writes; an older one refuses to launch). Update it first.
 - Changing the line restarts every box socket: running boxes need a relaunch.
