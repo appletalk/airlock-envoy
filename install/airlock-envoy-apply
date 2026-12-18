@@ -2790,13 +2790,11 @@ resolvers() {  # nameserver addresses in /etc/resolv.conf, all of them (Envoy's 
 # uid, for a runtime that reads only owner, group and mode on a mounted socket and ignores ACLs
 # (gVisor), where the ACL grant is refused in the sandbox. Owning the socket lets the client
 # change its mode, not move or replace it (the directory is root's), and on the host nobody
-# else can enter the directory to use a mode it opened. As owner it could also hard-link the
-# socket into any directory it can write on the same mount (the kernel refuses that to anyone
-# but the owner) and open that link to others, so with this line the sockets' directory is a
-# mount of its own, where nothing is the client's to write and no link leaves. One limit
-# stays, no reach the client lacked (it may connect, so it can relay for anyone): a box gets
-# the socket file itself, not the directory, so a mode opened on the host admits the box's
-# other uids (claude-airlock refuses to launch with such a socket).
+# else can enter the directory to use a mode it opened. Two limits, neither a reach the
+# client lacked (it may connect, so it can relay for anyone), both without a process behind
+# them: as owner it may hard-link the socket into a directory it can write on the same
+# filesystem (the kernel refuses that to anyone but the owner), and a box gets the socket
+# file itself, not the directory, so a mode opened on the host admits the box's other uids.
 # The relay is handed the listening socket by systemd, so Envoy's account needs no access to
 # the file.
 socket_dropin_path() { printf '/etc/systemd/system/airlock-envoy-proxy@%s.socket.d/client.conf' "$1"; }
@@ -2837,21 +2835,14 @@ render_socket_dropin() {
   local l=$1 u=${CLIENT[$1]} uid=${CLIENT_UID[$1]} d acl owner='' grant
   d="$SOCK_DIR/$u"
   acl="$(command -v setfacl)" || die "missing setfacl (Ubuntu/Debian: apt install acl)"
-  local unit='' mnt=''
   grant="u::rw-,g::---,o::---,u:$uid:rw-"
-  if [ "$SOCK_OWNER" = client ]; then
-    owner="SocketUser=$uid"$'\n' grant="u::rw-,g::---,o::---"
-    # The sockets' directory on a mount of its own (run-airlock\x2denvoy.mount, installed with
-    # the units): the socket's owner can then hard-link it nowhere. No mount, no socket.
-    unit='[Unit]'$'\n''Requires=run-airlock\x2denvoy.mount'$'\n''After=run-airlock\x2denvoy.mount'$'\n'
-    mnt="ExecStartPre=/usr/bin/mountpoint -q $SOCK_DIR"$'\n'
-  fi
+  if [ "$SOCK_OWNER" = client ]; then owner="SocketUser=$uid"$'\n' grant="u::rw-,g::---,o::---"; fi
   cat <<EOF
 # Rendered by airlock-envoy-apply from the site file. Edit the site file, not this.
 # Listener $l's box socket, for $u (uid $uid) alone.
-${unit}[Socket]
+[Socket]
 ListenStream=$d/$l.sock
-${owner}${mnt}ExecStartPre=/bin/sh -c '[ "\$\$(getent passwd $u | cut -d: -f3)" = $uid ]'
+${owner}ExecStartPre=/bin/sh -c '[ "\$\$(getent passwd $u | cut -d: -f3)" = $uid ]'
 ExecStartPre=/usr/bin/install -d -m 0755 -o root -g root $SOCK_DIR
 ExecStartPre=/usr/bin/mkdir -p -m 0700 $d
 ExecStartPre=$acl --set u::rwx,g::---,o::---,u:$uid:r-x $d

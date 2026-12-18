@@ -985,15 +985,6 @@ ck "socket-owner client: the socket is the client's, 0600, no ACL entry; the dro
    '[ "$(x stat -c %U:%a "$S")" = client:600 ] && [ "$(x getfacl -cp "$S" | grep -E "^(user|group|other|mask)" | LC_ALL=C sort | tr "\n" " ")" = "group::--- other::--- user::rw- " ] && x grep -qx "SocketUser=$(x id -u client)" /etc/systemd/system/airlock-envoy-proxy@c-anthropic.socket.d/client.conf'
 r="$(tunnel "$S" api.anthropic.com)"
 ck "socket-owner client: the client's tunnel works: got '$r'" '[ "$r" = 200 ]'
-# The sockets' directory is a mount of its own, so the owner can hard-link its socket nowhere:
-# not into a directory of its own on /run's mount (made here; the kernel would allow an owner
-# that link on one mount), and there is nothing it can write inside the sockets' mount.
-x install -d -o client -m 0700 /run/t-link
-ck "socket-owner client: /run/airlock-envoy is a tmpfs of its own, and the installed drop-in requires it" \
-   '[ "$(x findmnt -n -o FSTYPE -M /run/airlock-envoy)" = tmpfs ] && x mountpoint -q /run/airlock-envoy && x grep -q "^Requires=run-airlock.x2denvoy.mount$" /etc/systemd/system/airlock-envoy-proxy@c-anthropic.socket.d/client.conf'
-ck "socket-owner client: the owner cannot hard-link its socket out of that mount, and can write nowhere in it" \
-   '! x runuser -u client -- ln "$S" /run/t-link/door 2>/dev/null && ! x test -e /run/t-link/door && [ -z "$(x runuser -u client -- find /run/airlock-envoy -xdev -type d -writable 2>/dev/null)" ]'
-x rm -rf /run/t-link
 ck "socket-owner client: another user and nobody cannot connect; the directory is still root's, the client's alone to enter" \
    '! x runuser -u other -- socat -u /dev/null UNIX-CONNECT:"$S" 2>/dev/null && ! x runuser -u nobody -- socat -u /dev/null UNIX-CONNECT:"$S" 2>/dev/null && [ "$(x stat -c %U:%G /run/airlock-envoy/client)" = root:root ] && ! x runuser -u client -- sh -c "mv \"$S\" \"$S.x\" 2>/dev/null || rm -f \"$S\" 2>/dev/null"  && x test -S "$S"'
 x runuser -u client -- chmod 0666 "$S"
@@ -1013,19 +1004,6 @@ if [ -n "${AIRLOCK_REPO:-}" ]; then
     WORKSPACE=/nonexistent AIRLOCK_MOUNT_DENY=".ssh .gnupg" _airlock_socket_check '"$S"' 2>&1' || true)"
   ck "socket-owner client: ...and its check for a granted socket still refuses it: '$r'" '[[ "$r" == *"owned by you"* ]]'
 fi
-site "extra @anthropic example.com:443" "client extra client"
-x airlock-envoy-apply >/dev/null
-# No mount, no socket: with the mount unit masked a client-owned socket does not start.
-site "socket-owner client" "extra @anthropic example.com:443" "client extra client"
-x airlock-envoy-apply >/dev/null
-x systemctl stop "airlock-envoy-proxy@c-anthropic.socket" "airlock-envoy-proxy@extra.socket"
-x systemctl mask --runtime "run-airlock\\x2denvoy.mount" >/dev/null 2>&1
-x systemctl stop "run-airlock\\x2denvoy.mount" 2>/dev/null || true
-ck "socket-owner client: without its mount the box socket does not start" \
-   '! x systemctl start "airlock-envoy-proxy@c-anthropic.socket" 2>/dev/null && ! x test -S "$S"'
-x systemctl unmask --runtime "run-airlock\\x2denvoy.mount" >/dev/null 2>&1
-x systemctl start "airlock-envoy-proxy@c-anthropic.socket" "airlock-envoy-proxy@extra.socket"
-ck "socket-owner client: with the mount back the socket starts, on the tmpfs" '[ "$(tunnel "$S" api.anthropic.com)" = 200 ] && x mountpoint -q /run/airlock-envoy'
 site "extra @anthropic example.com:443" "client extra client"
 x airlock-envoy-apply >/dev/null
 ck "socket-owner back to the default: Envoy's account and the client's ACL again, and the tunnel works" \

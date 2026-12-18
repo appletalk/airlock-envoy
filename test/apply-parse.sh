@@ -1195,16 +1195,11 @@ ExecStopPost=/usr/bin/rm -f /run/airlock-envoy/$me/a.clients"
   # socket-owner client: the socket is the uid's own (by number, as the ACL names it), no ACL entry.
   printf 'socket-owner client\na example.com:443\nclient a %s\n' "$me" > "$work/site-own"
   wantown="${want/ExecStartPre=\/bin\/sh/SocketUser=$uid
-ExecStartPre=/usr/bin/mountpoint -q /run/airlock-envoy
 ExecStartPre=/bin/sh}"
-  wantown="[Unit]
-Requires=run-airlock\\x2denvoy.mount
-After=run-airlock\\x2denvoy.mount
-$wantown"
   wantown="${wantown/u::rw-,g::---,o::---,u:$uid:rw- /u::rw-,g::---,o::--- }"
   got="$("$apply" --render-socket-dropin a "$work/site-own" | grep -v '^#')"
   if [ "$got" = "$wantown" ] && [ "$got" != "$want" ] && [ "$(grep -c '^SocketUser=' <<< "$got")" = 1 ] && ! grep -q "u:$uid:rw-" <<< "$got"; then
-    echo "ok   socket drop-in, socket-owner client: the socket the uid's own, no ACL entry, the directory unchanged, its mount required"
+    echo "ok   socket drop-in, socket-owner client: the socket the uid's own, no ACL entry, the directory unchanged"
   else echo "FAIL socket drop-in with socket-owner client, got:"; echo "$got"; fails=$((fails+1)); fi
   if ! "$apply" --render-socket-dropin anthropic "$work/site" >/dev/null 2>&1; then echo "ok   socket drop-in: none for a listener without a client"
   else echo "FAIL socket drop-in for the built-in"; fails=$((fails+1)); fi
