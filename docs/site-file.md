@@ -150,16 +150,17 @@ refused inside the sandbox.
 
 - Owning the socket lets the client change its mode, not move or replace it (the directory is
   root's), and on the host no other account can enter the directory to use a mode it opened.
-- What the owner gains is no new reach (a client may connect, so it can always relay for
-  others with a process of its own), but two ways to do it with no process behind them, until
-  the socket next restarts:
-  - It may hard-link the socket into a directory it can write on the same filesystem, and open
-    the link's mode to other accounts (the kernel's `fs.protected_hardlinks` refuses that link
-    to anyone but the owner). The user's own runtime directory is a mount of its own, so a link
-    there fails; any other directory the client can write on the mount that holds `/run` would
-    do. Check as the client: `find /run -xdev -type d -writable` (it should print nothing).
-  - A box is given the socket file, not the directory, so a mode the client opens on the host
-    admits the other uids inside that user's boxes. (claude-airlock refuses to launch with a
+- **The sockets' directory becomes a mount of its own** (a small tmpfs at `/run/airlock-envoy`,
+  the unit `run-airlock\x2denvoy.mount`; the sockets require it and do not start without it).
+  An owner may hard-link its socket into any directory it can write on the same mount, and
+  open that link's mode to other accounts (the kernel's `fs.protected_hardlinks` refuses the
+  link to anyone but the owner): on `/run` itself that could be `/run/lock` or the like. A
+  link never crosses a mount, and nothing in this one is the client's to write. The mount
+  stays until the next boot if the line is taken out again (harmless: the sockets then live
+  in it as before).
+- One limit stays, no new reach (a client may connect, so it can always relay for others with
+  a process of its own): a box is given the socket file, not the directory, so a mode the
+  client opens on the host admits the other uids inside that user's boxes. (claude-airlock refuses to launch with a
     client-owned socket that group or others can reach.)
 - The launcher must accept a proxy socket owned by its own user (claude-airlock does when the
   directory is one only root writes; an older one refuses to launch). Update it first.

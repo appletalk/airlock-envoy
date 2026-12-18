@@ -674,7 +674,7 @@ path its rules don't allow), so boxed Claude can report the cause instead of gue
 
 | Path | Owner, mode | What |
 |---|---|---|
-| `/run/airlock-envoy/<user>/<listener>.sock` | airlock-envoy, ACL: owner and `<user>` rw (with `socket-owner client`: `<user>`, 0600, no ACL) | The socket a box gets, one per listener |
+| `/run/airlock-envoy/<user>/<listener>.sock` | airlock-envoy, ACL: owner and `<user>` rw (with `socket-owner client`: `<user>`, 0600, no ACL, and `/run/airlock-envoy` a tmpfs of its own) | The socket a box gets, one per listener |
 | `/run/airlock-envoy/<user>/<listener>.clients` | root, 0644 | The listener's client manifest |
 | `/run/airlock-envoy/<user>/<listener>.ca.crt` | root, 0644 | The interception CA, for a listener with an `intercept` line (copied from `/etc/airlock-envoy/clients/`) |
 | `/run/airlock-envoy/<user>/` | root, 0700, ACL: `<user>` r-x | That user's sockets and manifests; no other user may enter or list it |

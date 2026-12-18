@@ -169,7 +169,8 @@ for u in airlock-envoy.service airlock-envoy-web.service airlock-envoy-proxy@.so
          airlock-envoy-logrotate.service airlock-envoy-logrotate.timer \
          airlock-envoy-cred-expire.service airlock-envoy-cred-expire.timer \
          airlock-envoy-mint.service airlock-envoy-mint.timer \
-         airlock-envoy-ca-check.service airlock-envoy-ca-check.timer; do
+         airlock-envoy-ca-check.service airlock-envoy-ca-check.timer \
+         'run-airlock\x2denvoy.mount'; do
   install -m 0644 "$repo/systemd/$u" "/etc/systemd/system/$u"
 done
 # Earlier versions' one global client: each listener's own drop-in (airlock-envoy-apply) has

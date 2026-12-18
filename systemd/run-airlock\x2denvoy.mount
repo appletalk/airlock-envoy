@@ -1,0 +1,14 @@
+[Unit]
+Description=airlock box sockets, on a filesystem of their own
+Documentation=https://github.com/appletalk/airlock-envoy
+# Started by the box sockets that need it (`socket-owner client` in the site file; their
+# drop-ins require it), never on its own. A client that owns its socket could otherwise
+# hard-link it into any directory it can write on the same mount and open that link to other
+# accounts. Here there is no such directory: a link never crosses a mount, and nothing in
+# this one is the client's to write.
+
+[Mount]
+What=tmpfs
+Where=/run/airlock-envoy
+Type=tmpfs
+Options=mode=0755,uid=0,gid=0,nosuid,nodev,noexec,size=1m,nr_inodes=4096
