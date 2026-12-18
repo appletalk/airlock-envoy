@@ -1015,15 +1015,17 @@ if [ -n "${AIRLOCK_REPO:-}" ]; then
 fi
 site "extra @anthropic example.com:443" "client extra client"
 x airlock-envoy-apply >/dev/null
-# No mount, no socket: with the mount unit masked a client-owned socket does not start.
+# No mount, no socket: with the mount unit gone a client-owned socket does not start.
 site "socket-owner client" "extra @anthropic example.com:443" "client extra client"
 x airlock-envoy-apply >/dev/null
 x systemctl stop "airlock-envoy-proxy@c-anthropic.socket" "airlock-envoy-proxy@extra.socket"
-x systemctl mask --runtime "run-airlock\\x2denvoy.mount" >/dev/null 2>&1
 x systemctl stop "run-airlock\\x2denvoy.mount" 2>/dev/null || true
-ck "socket-owner client: without its mount the box socket does not start" \
-   '! x systemctl start "airlock-envoy-proxy@c-anthropic.socket" 2>/dev/null && ! x test -S "$S"'
-x systemctl unmask --runtime "run-airlock\\x2denvoy.mount" >/dev/null 2>&1
+x mv "/etc/systemd/system/run-airlock\\x2denvoy.mount" /root/t-mount.unit
+x systemctl daemon-reload
+ck "socket-owner client: without its mount unit the box socket does not start" \
+   '! x systemctl start "airlock-envoy-proxy@c-anthropic.socket" 2>/dev/null && ! x test -S "$S" && ! x mountpoint -q /run/airlock-envoy'
+x mv /root/t-mount.unit "/etc/systemd/system/run-airlock\\x2denvoy.mount"
+x systemctl daemon-reload
 x systemctl start "airlock-envoy-proxy@c-anthropic.socket" "airlock-envoy-proxy@extra.socket"
 ck "socket-owner client: with the mount back the socket starts, on the tmpfs" '[ "$(tunnel "$S" api.anthropic.com)" = 200 ] && x mountpoint -q /run/airlock-envoy'
 site "extra @anthropic example.com:443" "client extra client"
