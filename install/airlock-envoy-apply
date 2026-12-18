@@ -2790,11 +2790,13 @@ resolvers() {  # nameserver addresses in /etc/resolv.conf, all of them (Envoy's 
 # uid, for a runtime that reads only owner, group and mode on a mounted socket and ignores ACLs
 # (gVisor), where the ACL grant is refused in the sandbox. Owning the socket lets the client
 # change its mode, not move or replace it (the directory is root's), and on the host nobody
-# else can enter the directory to use a mode it opened. Two limits, neither a reach the
-# client lacked (it may connect, so it can relay for anyone), both without a process behind
-# them: as owner it may hard-link the socket into a directory it can write on the same
-# filesystem (the kernel refuses that to anyone but the owner), and a box gets the socket
-# file itself, not the directory, so a mode opened on the host admits the box's other uids.
+# else can enter the directory to use a mode it opened. Its limits, none a reach the
+# client lacked (it may connect, so it can relay for anyone), are ways to do that which
+# outlast its own processes: as owner it may hard-link the socket into a directory it can
+# write on the same mount (the kernel refuses that to anyone but the owner), or open the
+# mode and pass another account an open handle to the file; and a box gets the socket file
+# itself, not the directory, so a mode opened on the host admits the box's other uids.
+# docs/site-file.md has them.
 # The relay is handed the listening socket by systemd, so Envoy's account needs no access to
 # the file.
 socket_dropin_path() { printf '/etc/systemd/system/airlock-envoy-proxy@%s.socket.d/client.conf' "$1"; }

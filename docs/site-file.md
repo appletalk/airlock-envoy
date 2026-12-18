@@ -151,13 +151,16 @@ refused inside the sandbox.
 - Owning the socket lets the client change its mode, not move or replace it (the directory is
   root's), and on the host no other account can enter the directory to use a mode it opened.
 - What the owner gains is no new reach (a client may connect, so it can always relay for
-  others with a process of its own), but two ways to do it with no process behind them, until
+  others with a process of its own), but ways to do it that outlast its own processes, until
   the socket next restarts:
   - It may hard-link the socket into a directory it can write on the same filesystem, and open
     the link's mode to other accounts (the kernel's `fs.protected_hardlinks` refuses that link
     to anyone but the owner). The user's own runtime directory is a mount of its own, so a link
     there fails; any other directory the client can write on the mount that holds `/run` would
     do. Check as the client: `find /run -xdev -type d -writable` (it should print nothing).
+  - It may open the socket's mode and hand another account's process an open handle to the
+    file (a descriptor passed over a Unix socket): that process can then connect on its own,
+    past the directory.
   - A box is given the socket file, not the directory, so a mode the client opens on the host
     admits the other uids inside that user's boxes. (claude-airlock refuses to launch with a
     client-owned socket that group or others can reach.)
