@@ -143,6 +143,7 @@ declare -A HTTP_ENDPOINTS=() HTTP_TOOLS=() HTTP_DTOOLS=()
 declare -A CLIENT=() CLIENT_AT=() CLIENT_UID=()
 declare -A INTERCEPT=() IC_PATHS=() IC_CONTENT=() IC_AT=() IC_ALLOW=()   # intercept lines, per listener
 IC_REQ_LEVEL='' IC_REQ_USERS=() IC_REQ_AT=''   # intercept-required: the users whose listeners must intercept
+SOCK_OWNER=service SOCK_OWNER_AT=''            # socket-owner: who owns each box socket (service: Envoy's account)
 # The content rules an intercept line's allow may name: what the API would reach for the box.
 # Never the body rules (a body that can't be read can't be checked) or check-error.
 ICEPT_ALLOWABLE="server-web-tool mcp url-source agent-toolset remote-resource sandbox-egress domain-check"
@@ -256,6 +257,10 @@ parse() {  # parse <source label>, text on stdin
           add_unique IC_REQ_USERS "$w"
         done
         continue ;;
+      socket-owner)
+        [ -z "$SOCK_OWNER_AT" ] || die "$src:$n: socket-owner given twice (first at $SOCK_OWNER_AT)"
+        [ "${#words[@]}" = 2 ] && [[ "${words[1]}" =~ ^(service|client)$ ]] || die "$src:$n: want: socket-owner service|client"
+        SOCK_OWNER=${words[1]} SOCK_OWNER_AT="$src:$n"; continue ;;
       client)
         [ "${#words[@]}" = 3 ] || die "$src:$n: want: client <listener> <user>"
         [[ "${words[1]}" =~ ^[a-z][a-z0-9-]{0,31}$ ]] || die "$src:$n: bad listener name '${words[1]}'"
@@ -951,6 +956,7 @@ listing() {
   done
   [ "$LOG_JOURNAL" = off ] || echo "log-journal on"
   [ -z "$IC_REQ_AT" ] || echo "intercept-required $IC_REQ_LEVEL ${IC_REQ_USERS[*]}"
+  [ "$SOCK_OWNER" = service ] || echo "socket-owner $SOCK_OWNER"
   if any_web; then
     for d in "${INTERNAL_NAMES[@]}"; do printf 'internal-name %s\n' "$d"; done
     for d in "${INTERNAL_NETS[@]}"; do printf 'internal-net %s\n' "$d"; done
@@ -2778,6 +2784,12 @@ resolvers() {  # nameserver addresses in /etc/resolv.conf, all of them (Envoy's 
 # /run/airlock-envoy, in these drop-ins and through systemd. At start (at boot too) the name
 # must still have the uid the apply saw, or the socket does not start: a deleted user's uid
 # given to someone else does not inherit the sockets.
+# With `socket-owner client` the socket is that uid's own, mode 0600 and no ACL: the same one
+# uid, for a runtime that reads only owner, group and mode on a mounted socket and ignores ACLs
+# (gVisor), where the ACL grant is refused in the sandbox. Owning the socket lets the client
+# change its mode, not move or replace it (the directory is root's), and nobody else can
+# enter the directory to use a mode it opened. The relay is handed the listening socket by
+# systemd, so Envoy's account needs no access to the file.
 socket_dropin_path() { printf '/etc/systemd/system/airlock-envoy-proxy@%s.socket.d/client.conf' "$1"; }
 # The interception CA beside the socket (intercept prepare or on): copied in when the socket
 # starts (at boot), gone when it stops. Its own drop-in, written for every socket whether it
@@ -2813,19 +2825,21 @@ icept_set_ready() {  # the certificates an intercept line needs, minted
   for h in $ICEPT_HOSTS; do [ -f "$INTERCEPT_DIR/$h.yaml" ] || return 1; done
 }
 render_socket_dropin() {
-  local l=$1 u=${CLIENT[$1]} uid=${CLIENT_UID[$1]} d acl
+  local l=$1 u=${CLIENT[$1]} uid=${CLIENT_UID[$1]} d acl owner='' grant
   d="$SOCK_DIR/$u"
   acl="$(command -v setfacl)" || die "missing setfacl (Ubuntu/Debian: apt install acl)"
+  grant="u::rw-,g::---,o::---,u:$uid:rw-"
+  if [ "$SOCK_OWNER" = client ]; then owner="SocketUser=$uid"$'\n' grant="u::rw-,g::---,o::---"; fi
   cat <<EOF
 # Rendered by airlock-envoy-apply from the site file. Edit the site file, not this.
 # Listener $l's box socket, for $u (uid $uid) alone.
 [Socket]
 ListenStream=$d/$l.sock
-ExecStartPre=/bin/sh -c '[ "\$\$(getent passwd $u | cut -d: -f3)" = $uid ]'
+${owner}ExecStartPre=/bin/sh -c '[ "\$\$(getent passwd $u | cut -d: -f3)" = $uid ]'
 ExecStartPre=/usr/bin/install -d -m 0755 -o root -g root $SOCK_DIR
 ExecStartPre=/usr/bin/mkdir -p -m 0700 $d
 ExecStartPre=$acl --set u::rwx,g::---,o::---,u:$uid:r-x $d
-ExecStartPost=$acl --set u::rw-,g::---,o::---,u:$uid:rw- $d/$l.sock
+ExecStartPost=$acl --set $grant $d/$l.sock
 # Its client manifest, next to it and gone with it; airlock-envoy-apply keeps the /etc copy.
 ExecStartPost=-/usr/bin/install -m 0644 -o root -g root $CLIENTS_ETC/$l.clients $d/$l.clients
 ExecStopPost=/usr/bin/rm -f $d/$l.clients

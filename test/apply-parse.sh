@@ -29,6 +29,11 @@ refuses "uppercase host"               "only lowercase"        'a Example.com:44
 refuses "log-journal without a value"  "want: log-journal on|off" 'log-journal\na example.com:443\n'
 refuses "log-journal maybe"            "want: log-journal on|off" 'log-journal maybe\na example.com:443\n'
 lists "log-journal on in --list"           'a example.com:443\na client t\nlog-journal on' 'log-journal on\na example.com:443\nclient a t\n'
+refuses "socket-owner without a value"  "want: socket-owner service|client" 'socket-owner\na example.com:443\n'
+refuses "socket-owner anyone"           "want: socket-owner service|client" 'socket-owner group\na example.com:443\n'
+refuses "socket-owner twice"            "socket-owner given twice"          'socket-owner client\nsocket-owner service\na example.com:443\n'
+lists "socket-owner client in --list"         'a example.com:443\na client t\nsocket-owner client' 'socket-owner client\na example.com:443\nclient a t\n'
+lists "socket-owner service: not in --list"   'a example.com:443\na client t'                      'socket-owner service\na example.com:443\nclient a t\n'
 lists "log-journal off: not in --list"        'a example.com:443\na client t'                  'log-journal off\na example.com:443\nclient a t\n'
 refuses "wildcard"                     "only lowercase"        'a *.example.com:443\n'
 refuses "CRLF line ending"             "only lowercase"        'a example.com:443\r\n'
@@ -1187,6 +1192,15 @@ ExecStopPost=/usr/bin/rm -f /run/airlock-envoy/$me/a.clients"
   got="$("$apply" --render-socket-dropin a "$work/site" | grep -v '^#')"
   if [ "$got" = "$want" ]; then echo "ok   socket drop-in: the uid still the name's at start, the user's directory and the socket, for that uid alone"
   else echo "FAIL socket drop-in, got:"; echo "$got"; fails=$((fails+1)); fi
+  # socket-owner client: the socket is the uid's own (by number, as the ACL names it), no ACL entry.
+  printf 'socket-owner client\na example.com:443\nclient a %s\n' "$me" > "$work/site-own"
+  wantown="${want/ExecStartPre=\/bin\/sh/SocketUser=$uid
+ExecStartPre=/bin/sh}"
+  wantown="${wantown/u::rw-,g::---,o::---,u:$uid:rw- /u::rw-,g::---,o::--- }"
+  got="$("$apply" --render-socket-dropin a "$work/site-own" | grep -v '^#')"
+  if [ "$got" = "$wantown" ] && [ "$got" != "$want" ] && [ "$(grep -c '^SocketUser=' <<< "$got")" = 1 ] && ! grep -q "u:$uid:rw-" <<< "$got"; then
+    echo "ok   socket drop-in, socket-owner client: the socket the uid's own, no ACL entry, the directory unchanged"
+  else echo "FAIL socket drop-in with socket-owner client, got:"; echo "$got"; fails=$((fails+1)); fi
   if ! "$apply" --render-socket-dropin anthropic "$work/site" >/dev/null 2>&1; then echo "ok   socket drop-in: none for a listener without a client"
   else echo "FAIL socket drop-in for the built-in"; fails=$((fails+1)); fi
 else echo "skip socket drop-in: run as a login account (uid 1000 and up)"; fi

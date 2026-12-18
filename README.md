@@ -182,6 +182,7 @@ That gives alice a socket at `/run/airlock-envoy/alice/infra.sock`. A fuller exa
 | `internal-name <domain>...` | Site-wide: names (and subdomains) `web` treats as internal, beyond the built-ins. |
 | `internal-net <CIDR>...` | Site-wide: IPv4 or IPv6 ranges `web` refuses, beyond the built-ins. |
 | `http <host> rules <preset> ...` | Site-wide: defines a plain-HTTP destination. |
+| `socket-owner service\|client` | Site-wide: who owns each box socket (default `service`, Envoy's account with an ACL for the client; `client` for boxes under gVisor, which ignores ACLs). See [docs/site-file.md](docs/site-file.md#socket-owner). |
 | `log-journal on\|off` | Site-wide: every access log line also goes to the journal (default off). See [docs/audit-log.md](docs/audit-log.md#the-journal-copy). |
 | `intercept <listener> anthropic prepare\|on [paths off\|log\|enforce] [content off\|log\|enforce] [allow <rule>,...]` | Decrypt that listener's tunnels to the built-in `anthropic` hosts. See [Interception](#interception). |
 | `intercept-required prepare\|on <user>...` | Site-wide, optional: refuse the site file if a listener of these users reaches Anthropic without an `intercept` line at that level or above. See [Interception](#interception). |
@@ -202,7 +203,7 @@ Rules that matter most (full list in [docs/site-file.md](docs/site-file.md)):
 - **Name listeners after their user** (`alice-infra`, `agent-infra`) so the name in a box's
   config says whose it is.
 - **Strict syntax.** Lowercase names, explicit ports, no wildcards, URLs or Windows line
-  endings, and no IPv6 destinations. `admin`, `client`, `http`, `intercept`, `intercept-required`, `internal-name`, `internal-net`, `log-journal` and `anthropic` are reserved as
+  endings, and no IPv6 destinations. `admin`, `client`, `http`, `intercept`, `intercept-required`, `internal-name`, `internal-net`, `log-journal`, `socket-owner` and `anthropic` are reserved as
   listener names, and `web` is a destination. A bad line stops the apply with its line number.
 
 ### Interception
@@ -673,7 +674,7 @@ path its rules don't allow), so boxed Claude can report the cause instead of gue
 
 | Path | Owner, mode | What |
 |---|---|---|
-| `/run/airlock-envoy/<user>/<listener>.sock` | airlock-envoy, ACL: owner and `<user>` rw | The socket a box gets, one per listener |
+| `/run/airlock-envoy/<user>/<listener>.sock` | airlock-envoy, ACL: owner and `<user>` rw (with `socket-owner client`: `<user>`, 0600, no ACL) | The socket a box gets, one per listener |
 | `/run/airlock-envoy/<user>/<listener>.clients` | root, 0644 | The listener's client manifest |
 | `/run/airlock-envoy/<user>/<listener>.ca.crt` | root, 0644 | The interception CA, for a listener with an `intercept` line (copied from `/etc/airlock-envoy/clients/`) |
 | `/run/airlock-envoy/<user>/` | root, 0700, ACL: `<user>` r-x | That user's sockets and manifests; no other user may enter or list it |

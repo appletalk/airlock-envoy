@@ -976,6 +976,33 @@ x airlock-envoy-apply >/dev/null
 ck "the moved listener removed: its socket, manifest and drop-in go" \
    '! x test -e "$O2" && ! x test -e /run/airlock-envoy/client/o-x.clients && ! x test -e /etc/systemd/system/airlock-envoy-proxy@o-x.socket.d && [ "$(tunnel "$S" api.anthropic.com)" = 200 ]'
 
+# socket-owner client: each box socket its client's own (0600, no ACL), for a runtime that reads
+# only owner, group and mode on a mounted socket. The same one uid connects; the directory is
+# unchanged; taking the line out puts Envoy's account and the ACL back.
+site "socket-owner client" "extra @anthropic example.com:443" "client extra client"
+x airlock-envoy-apply >/dev/null
+ck "socket-owner client: the socket is the client's, 0600, no ACL entry; the drop-in names the uid" \
+   '[ "$(x stat -c %U:%a "$S")" = client:600 ] && [ "$(x getfacl -cp "$S" | grep -E "^(user|group|other|mask)" | LC_ALL=C sort | tr "\n" " ")" = "group::--- other::--- user::rw- " ] && x grep -qx "SocketUser=$(x id -u client)" /etc/systemd/system/airlock-envoy-proxy@c-anthropic.socket.d/client.conf'
+r="$(tunnel "$S" api.anthropic.com)"
+ck "socket-owner client: the client's tunnel works: got '$r'" '[ "$r" = 200 ]'
+ck "socket-owner client: another user and nobody cannot connect; the directory is still root's, the client's alone to enter" \
+   '! x runuser -u other -- socat -u /dev/null UNIX-CONNECT:"$S" 2>/dev/null && ! x runuser -u nobody -- socat -u /dev/null UNIX-CONNECT:"$S" 2>/dev/null && [ "$(x stat -c %U:%G /run/airlock-envoy/client)" = root:root ] && ! x runuser -u client -- sh -c "mv \"$S\" \"$S.x\" 2>/dev/null || rm -f \"$S\" 2>/dev/null"  && x test -S "$S"'
+x runuser -u client -- chmod 0666 "$S"
+ck "socket-owner client: a mode the client opens up admits nobody else (the directory gate)" \
+   '! x runuser -u other -- socat -u /dev/null UNIX-CONNECT:"$S" 2>/dev/null'
+if [ -n "${AIRLOCK_REPO:-}" ]; then
+  r="$(x runuser -u client -- bash -c 'eval "$(sed -n "/^_airlock_socket_check() {/,/^}/p" /airlock/bin/claude-airlock)"
+    WORKSPACE=/nonexistent AIRLOCK_MOUNT_DENY=".ssh .gnupg" _airlock_socket_check '"$S"' proxy 2>&1')"
+  ck "socket-owner client: claude-airlock's proxy socket check accepts it: '$r'" '[ "$r" = "$S" ]'
+  r="$(x runuser -u client -- bash -c 'eval "$(sed -n "/^_airlock_socket_check() {/,/^}/p" /airlock/bin/claude-airlock)"
+    WORKSPACE=/nonexistent AIRLOCK_MOUNT_DENY=".ssh .gnupg" _airlock_socket_check '"$S"' 2>&1' || true)"
+  ck "socket-owner client: ...and its check for a granted socket still refuses it: '$r'" '[[ "$r" == *"owned by you"* ]]'
+fi
+site "extra @anthropic example.com:443" "client extra client"
+x airlock-envoy-apply >/dev/null
+ck "socket-owner back to the default: Envoy's account and the client's ACL again, and the tunnel works" \
+   '[ "$(x stat -c %U "$S")" = airlock-envoy ] && x getfacl -cp "$S" | grep -qx "user:client:rw-" && [ "$(tunnel "$S" api.anthropic.com)" = 200 ]'
+
 if [ -n "${AIRLOCK_REPO:-}" ]; then
   # claude-airlock's own socket check, extracted from the checkout and run as the client.
   r="$(x runuser -u client -- bash -c 'eval "$(sed -n "/^_airlock_socket_check() {/,/^}/p" /airlock/bin/claude-airlock)"

@@ -36,8 +36,9 @@ listener with a socket has exactly one; a listener only included by others has n
 **Where the socket goes.** `/run/airlock-envoy/<user>/<listener>.sock`, in a directory only that
 uid may enter (root's, 0700 with an ACL), with an ACL on the socket for that uid alone.
 
-- An ACL by uid, not a group: rootless containers drop supplementary groups, so a group would
-  not work, and no group membership matters.
+- An ACL by uid, not a group. A box's processes all carry their user's primary group (rootless
+  podman's keep-id keeps it), so a group would admit every uid in that user's boxes, not only
+  the one the agent runs as.
 - The directory is root's, so nothing running as the user can swap the socket.
 - Names are not secret. Other users see user and listener names (in `/run/airlock-envoy/`, the
   units' drop-ins, systemd), but cannot enter, list or connect.
@@ -137,6 +138,20 @@ Site-wide lines, not listeners. They say what `web` treats as internal, beyond t
 `off`). For a reader that should take Envoy's lines from the journal rather than from Envoy's
 own directory: [audit-log.md](audit-log.md#the-journal-copy).
 
+## `socket-owner`
+
+`socket-owner client` (site-wide, default `service`) makes each box socket its client's own:
+owned by that uid, mode 0600, no ACL. The same one uid may connect, and the directory is
+unchanged. It is for boxes under a runtime that reads only owner, group and mode on a mounted
+socket and ignores ACLs (gVisor): there the ACL grant on a socket owned by Envoy's account is
+refused inside the sandbox.
+
+- Owning the socket lets the client change its mode, not move or replace it (the directory is
+  root's), and no other account can enter the directory to use a mode it opened.
+- The launcher must accept a proxy socket owned by its own user (claude-airlock does when the
+  directory is one only root writes; an older one refuses to launch). Update it first.
+- Changing the line restarts every box socket: running boxes need a relaunch.
+
 ## `intercept`
 
 `intercept <listener> anthropic prepare|on [paths off|log|enforce] [content off|log|enforce] [allow <rule>,...]`
@@ -158,7 +173,7 @@ or if a named user has no listener at all.
 - `#` starts a comment.
 - Listener names: `a-z`, `0-9` and `-`, starting with a letter, up to 32 characters.
 - Reserved: `admin` (Envoy's admin socket), `client`, `http`, `intercept`,
-  `intercept-required`, `internal-name`, `internal-net`, `log-journal`, and the built-in
+  `intercept-required`, `internal-name`, `internal-net`, `log-journal`, `socket-owner`, and the built-in
   `anthropic`. `web` is a destination, not a listener name.
 - A bad line stops the apply with its line number.
 
